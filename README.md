@@ -1,18 +1,10 @@
 # Intra-frame Trail
 
-Intra-frame Trail is a KWin effect that redraws the cursor at every position sampled during the previous frame. Modern mice report far more positions per frame than the compositor draws, so a moving pointer leaves a trail of the intermediate positions that would otherwise be skipped; drawing them improves the pointer's visual smoothness and click accuracy. Written in C++ and OpenGL against KWin's effect API (requires an OpenGL-capable compositor).
-
-Not just for extreme 8000 Hz mice: even with a standard 250 Hz office mouse on a 60 Hz display, it quadruples the perceived cursor density, turning choppy cursor jumping into smooth, readable motion.
+Intra-frame Trail is a KWin effect that renders a single-frame cursor trail, drawing every mouse sample within the frame without discarding intermediate sample data to improve click accuracy.
 
 The following is a demonstration video; the right side shows the view with this KWin effect enabled:
 
 https://github.com/user-attachments/assets/b65f0f27-ce55-4336-ac58-59105d327ec2
-
-## Principle
-
-The human visual system has a relatively low temporal resolution for tracking fast-moving objects; instead, spatial information strongly dominates our perception of motion. When a cursor moves rapidly across a screen, it normally renders as a series of disconnected, discrete jumps.
-
-Therefore, even on modern displays with high refresh rates such as 120 Hz or above, embedding more spatial information about the cursor's trajectory within a single frame provides crucial visual context. By drawing the intermediate positions that the mouse hardware reports between frames, this effect bridges the visual gaps. This dramatically enhances the brain's perception of smooth, continuous motion and improves your subconscious ability to track and predict the cursor's exact location.
 
 ## Requirements
 
