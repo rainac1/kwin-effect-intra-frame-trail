@@ -94,6 +94,7 @@ That live call requires the running KWin to have the plugin on Qt's plugin path.
 | `MaxSamples` | `256` | Per-frame draw budget |
 | `SampleStride` | `1` | Keep one out of every `N` samples |
 | `BlockDirectScanout` | `false` | Force compositing over fullscreen direct-scanout windows (also disables hardware cursor plane while active) |
+| `IncludeInCapture` | `true` | Render the trail into PipeWire screencasts and screenshots using an isolated capture path (color pickers are always excluded) |
 | `Fade` | `true` | Enable width-of-zero hierarchical opacity (`L = m - ctz(k)`) |
 | `FadeMode` | `geometric` | Attenuation curve per level: `geometric` (`pow(FadeBase, -L)`) or `beer-lambert` (`1 - exp(-FadeOpticalDepth * 2^-L)`) |
 | `FadeBase` | `1.618` | Base `b` (`>= 1.0`) for `geometric` mode (`1.0` is full opacity) |
@@ -174,7 +175,7 @@ QT_LOGGING_RULES="kwin_effect_trail.debug=true" dbus-run-session kwin_wayland ..
 - **No `kwin_effect_trail` output at all:**
   The plugin is not loaded; see the first two entries above.
 - **Trail does not show up in a screenshot or screencast:**
-  Expected. Set `TRAIL_KWIN_SELFCHECK=1` to verify the pixels drawn on screen.
+  Check that `[Effect-trail] IncludeInCapture` is `true` (the default). If the pointer was already stationary when a screenshot was taken, no trail is drawn. Set `TRAIL_KWIN_SELFCHECK=1` to verify the pixels drawn on output passes.
 - **Pointer gets bigger while shaking it:**
   That is KWin's Shake Cursor effect. Disable it with:
   ```bash

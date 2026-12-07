@@ -119,6 +119,26 @@ private:
     };
 
     /**
+     * Per capture-view painting state (PipeWire screencast streams, screenshots).
+     *
+     * Kept strictly separate from OutputFrameState so capture passes never
+     * consume an output's SampleRing, corrupt an output's previousDamage, or
+     * interfere with VRR / direct-scanout decisions. Samples are read
+     * non-destructively from m_captureHistory using lastSeq.
+     */
+    struct CaptureViewState
+    {
+        RenderView *view = nullptr;
+        std::vector<Trail::Sample> samples;
+        Trail::CursorShape cursorShape;
+        Region damage;
+        Region previousDamage;
+        std::uint64_t lastSeq = 0;
+        QPointF headPos;
+        bool hasHead = false;
+    };
+
+    /**
      * What the cached texture and m_cursorShape were built from.
      *
      * These are the cheap properties of the cursor; comparing them every frame
@@ -144,6 +164,21 @@ private:
     const OutputFrameState *findFrame(LogicalOutput *screen) const;
     OutputFrameState &findOrCreateFrame(LogicalOutput *screen);
 
+    CaptureViewState *findCaptureView(RenderView *view);
+    const CaptureViewState *findCaptureView(RenderView *view) const;
+    CaptureViewState &findOrCreateCaptureView(RenderView *view);
+
+    /** Prepare a non-output capture render pass (PipeWire screencast, screenshot). */
+    void prePaintCapture(ScreenPrePaintData &data);
+
+    /** Render the prepared trail samples into @p renderTarget. */
+    void paintTrail(const RenderTarget &renderTarget,
+                    const RenderViewport &viewport,
+                    const std::vector<Trail::Sample> &samples,
+                    const Trail::CursorShape &cursorShape,
+                    bool hasHead,
+                    const QPointF &headPos);
+
     /** Maximum scale across all known outputs (for crisp GPU cursor rendering). */
     double maxOutputScale() const;
 
@@ -165,7 +200,8 @@ private:
     /** Fallback renderer when the custom batched shader is unavailable. */
     void paintFallback(const RenderTarget &renderTarget,
                        const QMatrix4x4 &projection,
-                       const OutputFrameState &frame,
+                       const std::vector<Trail::Sample> &samples,
+                       bool hasHead,
                        double scale,
                        const QSizeF &deviceSize,
                        const QPointF &deviceHotspot);
@@ -198,6 +234,10 @@ private:
 
     /** State of every output, stored contiguously for fast scan on hot paths. */
     std::vector<OutputEntry> m_frames;
+    /** Non-destructive history shared by capture passes (screencast, screenshot). */
+    Trail::SampleHistory m_captureHistory;
+    /** Per capture-view state, cleaned up automatically on RenderView::destroyed. */
+    std::vector<std::unique_ptr<CaptureViewState>> m_captureViews;
 
     /**
      * View of the render pass being prepared. paintScreen() is not told which
@@ -207,6 +247,7 @@ private:
      */
     RenderView *m_currentView = nullptr;
     LogicalOutput *m_currentScreen = nullptr;
+    RenderView *m_currentCaptureView = nullptr;
 
     /** LRU cache for QImage-backed cursors (theme shapes and animated sprites). */
     std::vector<CachedTexture> m_textureCache;
@@ -258,6 +299,8 @@ private:
      * plane and fullscreen direct scanout.
      */
     bool m_blockDirectScanout = false;
+    /** Whether to render the trail into PipeWire screencasts and screenshots. */
+    bool m_includeInCapture = true;
     /** Width-of-zero layered opacity parameters and precomputed per-level table. */
     Trail::FractalOpacityConfig m_fade;
     Trail::LevelOpacityTable m_levelOpacities{};

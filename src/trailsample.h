@@ -100,6 +100,46 @@ private:
     std::uint64_t m_dropped = 0;
 };
 
+/**
+ * Fixed-capacity, overwrite-oldest sample history for non-destructive readers
+ * (such as PipeWire screencasts and screenshots).
+ *
+ * Unlike SampleRing, reading never consumes samples or advances a shared read
+ * cursor, so multiple capture views running at different frame rates can each
+ * track their own sequence number without starving physical outputs or each
+ * other.
+ */
+class SampleHistory
+{
+public:
+    explicit SampleHistory(std::size_t capacity);
+
+    /** Producer side: append a sample, overwriting the oldest slot when full. */
+    void push(const Sample &sample) noexcept;
+
+    /** Monotonic count of samples pushed so far. */
+    std::uint64_t writeSequence() const noexcept
+    {
+        return m_write.load(std::memory_order_acquire);
+    }
+
+    /**
+     * Copy up to @p maxOut newest samples with sequence >= @p minSeq and
+     * time >= @p minTime into @p out (oldest first). Does not modify the buffer.
+     * If @p nextSeq is non-null, writes the observed write sequence to it.
+     */
+    std::size_t collectSince(std::uint64_t minSeq,
+                             TimeUs minTime,
+                             Sample *out,
+                             std::size_t maxOut,
+                             std::uint64_t *nextSeq = nullptr) const noexcept;
+
+private:
+    std::vector<Sample> m_data;
+    std::size_t m_mask = 0;
+    std::atomic<std::uint64_t> m_write{0};
+};
+
 /** Size and hotspot of the cursor image, in logical coordinates. */
 struct CursorShape
 {

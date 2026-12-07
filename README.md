@@ -140,6 +140,7 @@ Enabled=true
 MaxSamples=256
 SampleStride=1
 BlockDirectScanout=false
+IncludeInCapture=true
 Fade=true
 FadeMode=geometric
 FadeBase=1.618
@@ -152,6 +153,7 @@ The trail is always exactly one frame long: the effect draws every sample the po
 - `MaxSamples` caps how many cursors are drawn per frame.
 - `SampleStride` keeps one out of every `N` samples and drops the rest before they are buffered, so the drawn cursors end up `N` times further apart while the trail still covers that same frame (`1` keeps every sample).
 - `BlockDirectScanout` (`false` by default) keeps KWin's hardware cursor plane and fullscreen direct scanout intact on normal composited desktops; set to `true` to pull fullscreen direct-scanout windows back into compositing so the trail can draw over them.
+- `IncludeInCapture` (`true` by default) renders the trail into PipeWire screencasts (OBS, Spectacle video, screen sharing) and screenshots using an isolated non-destructive sample history and per-capture-view damage tracking, without disturbing physical outputs. Tiny targets such as color pickers are always excluded. Set to `false` to omit the trail from captures.
 - `Fade` (`true` by default) enables width-of-zero hierarchical opacity across the frame's `n` cursors (numbered `0` to `n - 1` from newest to oldest): cursor `0` sits at level `0` (opacity `1.0`), and with `m = floor(log2(n - 1)) + 1` and `v = ctz(k)` (`2^v = lowbit(k)`), cursor `k` (`1 <= k <= n - 1`) belongs to level `L = m - v` (`1 <= L <= m`). Each level computes a preset perceived brightness `p(L)`:
   - `FadeMode=geometric` (default): `p(L) = pow(FadeBase, -L)`, defaulting to `FadeBase=1.618`.
   - `FadeMode=beer-lambert`: dyadic optical thickness `τ(L) = FadeOpticalDepth * 2^-L` (`FadeOpticalDepth=2.0` by default), `p(L) = 1 - exp(-τ(L))`, so overlapping samples at the same level add optical thickness naturally.
@@ -175,7 +177,7 @@ KWin re-reads the `[Effect-trail]` settings when `kwinrc` changes; the `[Plugins
 - **Plugin ID:** The plugin ID is the file name (`trail.so`), not a field in `metadata.json`.
 - **Color management:** The trail is converted from sRGB into the output's color description, so it follows display brightness, Night Light, and HDR settings the same way the composited pointer does, in both SDR and HDR modes.
 - **Erasing frame:** The effect keeps one repaint scheduled while a trail is on screen. Because the trail is drawn on top of the scene, it only disappears when a later frame repaints the region it was drawn into; while the pointer moves, motion events schedule those frames anyway, but once it stops nothing else produces damage and the last copy would stay behind as a bright edge around the pointer.
-- **Screenshots and screencasts:** Captures will not show the trail. Set `TRAIL_KWIN_SELFCHECK=1` to make the effect read back its own pixels and log how many it changed.
+- **Screenshots and screencasts:** Enabled by default (`IncludeInCapture=true`), so PipeWire recordings and screenshots include the trail without affecting the physical display's refresh rate or damage tracking. Set `IncludeInCapture=false` to omit the trail from captures, or `TRAIL_KWIN_SELFCHECK=1` to log pixel readback diagnostics on output passes.
 - **Multi-monitor & mixed scaling:** Every output gets the trail, including on multi-monitor and mixed-scaling setups—each output has its own sample buffer and damage, so one monitor being painted first does not consume the samples of the others.
 - **Shake Cursor:** Shake Cursor magnifies the pointer on fast back-and-forth motion, which is the exact motion that reveals a trail. To disable it:
   ```bash

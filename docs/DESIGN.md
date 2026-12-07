@@ -88,9 +88,11 @@ bool Effect::paintScreen(const RenderTarget &, const RenderViewport &,
 - `kcoreaddons_add_plugin` installs into `${KDE_INSTALL_PLUGINDIR}/kwin/effects/plugins`. ECM only appends the `qt6` component when the prefix equals Qt's prefix, so the project sets `KDE_INSTALL_PLUGINDIR=${KDE_INSTALL_LIBDIR}/qt6/plugins` explicitly to land in `/usr/lib64/qt6/plugins/kwin/effects/plugins/`.
 - AUTOMOC cannot see the JSON file name inside the macro, so editing `metadata.json` does not regenerate the embedded metadata; delete `build/src/trail_autogen` when `metadata.json` is newer than the built plugin.
 
-### 2.7 Screenshots and screencasts do not include the overlay
+### 2.7 Screenshots and screencasts use an isolated capture path
 
-Spectacle and screencasts show the scene without the overlay. Automated pixel verification therefore has to read back inside the effect ([Section 7](#7-verification)).
+Capture passes (PipeWire screencast streams, Spectacle screenshots, color pickers) run through the same effect chain with their own `RenderView` (`view->backendOutput() == nullptr`), while sharing `data.screen` with the physical output (or passing `nullptr` for region captures). They **must not** touch `OutputFrameState`, or they would consume the output's `SampleRing`, corrupt `frame.previousDamage`, and clobber VRR / direct-scanout state.
+
+Instead, `pointerMotion()` also appends each sample to a shared overwrite-oldest `Trail::SampleHistory`, and each capture `RenderView*` owns an isolated `CaptureViewState` (automatically cleaned up via `QObject::destroyed`) that reads non-destructively by sequence number (`lastSeq`), tracks its own `previousDamage`, and culls against `data.view->viewport()`. Tiny targets (`< 16×16`, such as 1×1 color pickers) are skipped, and `[Effect-trail] IncludeInCapture` (default `true`) lets users opt out cleanly.
 
 ### 2.8 Effects that interfere with observation
 
@@ -204,7 +206,7 @@ The effect therefore answers for the frame it has just prepared. `prePaintScreen
 
 The time window this replaced—a multiple of the smoothed paint interval after the last motion event—was wrong in both directions. That interval was measured between output passes, so a compositor that was idle while the video was scanned out inflated it and kept the video off its plane for many frames after the trail had already been erased. Conversely, an erasing frame that arrived after the window had expired was itself allowed to scan out, which dropped the repaint of `frame.previousDamage` and left the exact residue [6.2](#62-the-trail-has-to-schedule-its-own-erasing-frame) exists to prevent. Both issues disappear when answering for the frame that was just prepared instead.
 
-A capture pass (screencast, screenshot) returns before the decision is taken, so it leaves the recorded output alone, and `paintScreen()` is only reached for output passes as well.
+A capture pass (screencast, screenshot) is routed through `prePaintCapture()` before `m_scanoutBlockOutput` is touched, so it never alters the output's direct-scanout decision or per-output frame state.
 
 ### 6.4 The trail is not drawn while VRR is in force
 
@@ -249,6 +251,7 @@ Three things to check against it:
 | `MaxSamples` | `256` | Per-frame cursor cap |
 | `SampleStride` | `1` | Keep one out of every `N` samples, drop the rest |
 | `BlockDirectScanout` | `false` | Block direct scanout on active frames (`false` preserves hardware cursor plane and fullscreen direct scanout) |
+| `IncludeInCapture` | `true` | Render the trail into PipeWire screencasts and screenshots via an isolated non-destructive history and per-view damage state |
 | `Fade` | `true` | Enable width-of-zero hierarchical opacity across the frame's `n` cursors |
 | `FadeMode` | `geometric` | Per-level brightness curve: `geometric` (`pow(FadeBase, -L)`) or `beer-lambert` (`1 - exp(-FadeOpticalDepth * 2^-L)`) |
 | `FadeBase` | `1.618` | Geometric decay base (`1.0`–`16.0`) per level `L = m - ctz(k)` |

@@ -63,6 +63,8 @@ constexpr Trail::TimeUs kMaxPlausibleEventAgeUs = 1'000'000;
 constexpr int kDefaultMaxSamples = 256;
 constexpr int kDefaultSampleStride = 1;
 constexpr bool kDefaultBlockDirectScanout = false;
+constexpr bool kDefaultIncludeInCapture = true;
+constexpr int kMinCaptureExtentPx = 16;
 constexpr bool kDefaultFadeEnabled = true;
 constexpr double kDefaultFadeBase = 1.618;
 constexpr double kMinFadeBase = 1.0;
@@ -102,12 +104,12 @@ Rect toIntRect(const QRectF &rect)
     return RectF(rect).toAlignedRect();
 }
 
-Trail::TimeUs frameIntervalFromView(const RenderView *view)
+Trail::TimeUs frameIntervalFromView(const RenderView *view, const LogicalOutput *screen = nullptr)
 {
-    if (!view) {
-        return kDefaultFrameIntervalUs;
+    uint refreshRateMHz = view ? view->refreshRate() : 0;
+    if (refreshRateMHz == 0 && screen) {
+        refreshRateMHz = screen->refreshRate();
     }
-    const uint refreshRateMHz = view->refreshRate();
     if (refreshRateMHz == 0) {
         return kDefaultFrameIntervalUs;
     }
@@ -143,6 +145,7 @@ TrailEffect::OutputFrameState::OutputFrameState()
 }
 
 TrailEffect::TrailEffect()
+    : m_captureHistory(kRingCapacity)
 {
     // KWin's only way to observe individual pointer samples: it broadcasts the
     // current position but keeps no history, so we collect it ourselves. The
@@ -224,6 +227,50 @@ TrailEffect::OutputFrameState &TrailEffect::findOrCreateFrame(LogicalOutput *scr
     return ref;
 }
 
+TrailEffect::CaptureViewState *TrailEffect::findCaptureView(RenderView *view)
+{
+    for (const std::unique_ptr<CaptureViewState> &entry : m_captureViews) {
+        if (entry->view == view) {
+            return entry.get();
+        }
+    }
+    return nullptr;
+}
+
+const TrailEffect::CaptureViewState *TrailEffect::findCaptureView(RenderView *view) const
+{
+    for (const std::unique_ptr<CaptureViewState> &entry : m_captureViews) {
+        if (entry->view == view) {
+            return entry.get();
+        }
+    }
+    return nullptr;
+}
+
+TrailEffect::CaptureViewState &TrailEffect::findOrCreateCaptureView(RenderView *view)
+{
+    if (CaptureViewState *existing = findCaptureView(view)) {
+        return *existing;
+    }
+    auto state = std::make_unique<CaptureViewState>();
+    state->view = view;
+    CaptureViewState &ref = *state;
+    m_captureViews.push_back(std::move(state));
+
+    connect(view, &QObject::destroyed, this, [this, view] {
+        std::erase_if(m_captureViews, [view](const std::unique_ptr<CaptureViewState> &entry) {
+            return entry->view == view;
+        });
+        if (m_currentCaptureView == view) {
+            m_currentCaptureView = nullptr;
+        }
+        if (m_currentView == view) {
+            m_currentView = nullptr;
+        }
+    });
+    return ref;
+}
+
 double TrailEffect::maxOutputScale() const
 {
     double maxScale = 1.0;
@@ -244,6 +291,7 @@ void TrailEffect::reconfigure(ReconfigureFlags flags)
     m_maxSamples = std::clamp(config.readEntry("MaxSamples", kDefaultMaxSamples), 1, int(kRingCapacity));
     m_sampleStride = std::max(config.readEntry("SampleStride", kDefaultSampleStride), 1);
     m_blockDirectScanout = config.readEntry("BlockDirectScanout", kDefaultBlockDirectScanout);
+    m_includeInCapture = config.readEntry("IncludeInCapture", kDefaultIncludeInCapture);
 
     m_fade.enabled = config.readEntry("Fade", kDefaultFadeEnabled);
     m_fade.mode = parseFadeMode(config.readEntry("FadeMode", QStringLiteral("geometric")));
@@ -301,6 +349,10 @@ void TrailEffect::pointerMotion(PointerMotionEvent *event)
         : QRectF(sample.x - 1.0, sample.y - 1.0, 2.0, 2.0);
     const Rect intRect = toIntRect(sampleRect);
 
+    // Record in the shared non-destructive history for capture passes
+    // (PipeWire screencasts and screenshots) as well as every output's ring.
+    m_captureHistory.push(sample);
+
     // Push into every output's ring, and coalesce addRepaint() to at most once
     // per output per frame interval. prePaintScreen() adds the exact damage for
     // every collected sample, so waking the render loop once per frame is
@@ -320,14 +372,104 @@ void TrailEffect::pointerMotion(PointerMotionEvent *event)
     }
 }
 
+void TrailEffect::prePaintCapture(ScreenPrePaintData &data)
+{
+    if (!data.view) {
+        return;
+    }
+
+    // Skip tiny capture targets such as 1x1 color pickers so the trail never
+    // pollutes sampled colors.
+    const RectF viewRect = data.view->viewport();
+    const QSize viewDeviceSize = data.view->deviceSize();
+    if (viewRect.width() < kMinCaptureExtentPx || viewRect.height() < kMinCaptureExtentPx
+        || viewDeviceSize.width() < kMinCaptureExtentPx || viewDeviceSize.height() < kMinCaptureExtentPx) {
+        return;
+    }
+
+    if (!m_enabled || !m_includeInCapture) {
+        if (CaptureViewState *existing = findCaptureView(data.view); existing && !existing->previousDamage.isEmpty()) {
+            m_currentCaptureView = data.view;
+            existing->samples.clear();
+            existing->damage = Region();
+            data.paint += existing->previousDamage;
+        }
+        return;
+    }
+
+    CaptureViewState &capture = findOrCreateCaptureView(data.view);
+    m_currentCaptureView = data.view;
+
+    const double targetScale = std::max(maxOutputScale(), double(data.view->scale()));
+    if (m_cursorDirty || !m_activeCursorTexture || !m_cursorShape.isValid() || cursorGeometryChanged(targetScale)) {
+        effects->makeOpenGLContextCurrent();
+        refreshCursorShape(data.view, targetScale);
+        m_cursorDirty = false;
+    }
+
+    capture.cursorShape = m_cursorShape;
+    Cursor *cursor = Cursors::self()->currentCursor();
+    capture.hasHead = cursor && !Cursors::self()->isCursorHidden();
+    capture.headPos = capture.hasHead ? cursor->pos() : QPointF();
+
+    const OutputFrameState *outputFrame = data.screen ? findFrame(data.screen) : nullptr;
+    const bool vrrActive = outputFrame && outputFrame->vrrActive;
+
+    if (vrrActive || !canDraw()) {
+        capture.samples.clear();
+        capture.lastSeq = m_captureHistory.writeSequence();
+    } else {
+        const Trail::TimeUs now = monotonicNowUs();
+        const Trail::TimeUs captureIntervalUs = frameIntervalFromView(data.view, data.screen);
+        // On a one-shot capture (e.g. screenshot) or first stream frame, read
+        // one capture interval leading up to now. On recurring screencast
+        // frames, read every new sample since lastSeq, clamped to at most two
+        // capture intervals so resuming after a pause never smears old samples.
+        const Trail::TimeUs windowUs = (capture.lastSeq == 0)
+            ? captureIntervalUs
+            : std::min<Trail::TimeUs>(captureIntervalUs * 2, kMaxFrameIntervalUs);
+        const Trail::TimeUs minTime = now > windowUs ? now - windowUs : 0;
+
+        capture.samples.resize(std::size_t(m_maxSamples));
+        std::uint64_t nextSeq = capture.lastSeq;
+        const std::size_t count = m_captureHistory.collectSince(
+            capture.lastSeq, minTime, capture.samples.data(), std::size_t(m_maxSamples), &nextSeq);
+        capture.samples.resize(count);
+        capture.lastSeq = nextSeq;
+
+        if (!capture.samples.empty()) {
+            const Rect viewBounds = toIntRect(QRectF(viewRect.x(), viewRect.y(), viewRect.width(), viewRect.height()));
+            std::erase_if(capture.samples, [&](const Trail::Sample &sample) {
+                if (capture.hasHead && isSameLogicalPoint(sample, capture.headPos)) {
+                    return true;
+                }
+                return !viewBounds.intersects(toIntRect(Trail::cursorRect(sample, capture.cursorShape)));
+            });
+        }
+    }
+
+    Region damage = capture.previousDamage;
+    capture.damage = Region();
+    for (const Trail::Sample &sample : capture.samples) {
+        capture.damage += toIntRect(Trail::cursorRect(sample, capture.cursorShape));
+    }
+    damage |= capture.damage;
+    if (!damage.isEmpty()) {
+        data.paint += damage;
+    }
+}
+
 void TrailEffect::prePaintScreen(ScreenPrePaintData &data)
 {
-    // Capture paths render the very same scene through the very same effect
-    // chain, but into a target of their own (screencast, screenshot, color
-    // picker, screen transform). Leave per-output state untouched for them.
+    // Capture paths (PipeWire screencast, screenshot, color picker, screen
+    // transform) render through the same effect chain with their own
+    // RenderView. Keep them completely isolated from per-output state so they
+    // never consume OutputFrameState::ring or corrupt output damage/VRR state.
     m_currentView = data.view;
+    m_currentCaptureView = nullptr;
     if (!isOutputRenderPass(data.screen)) {
         m_currentScreen = nullptr;
+        prePaintCapture(data);
         effects->prePaintScreen(data);
         return;
     }
@@ -424,6 +566,33 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
     }
 
     if (!isOutputRenderPass(screen)) {
+        if (!m_currentCaptureView) {
+            return true;
+        }
+        CaptureViewState *capture = findCaptureView(m_currentCaptureView);
+        if (!capture) {
+            return true;
+        }
+
+        const Region currentDamage = capture->damage;
+        capture->previousDamage = currentDamage;
+        capture->damage = Region();
+
+        if (!m_enabled || !m_includeInCapture || !effects->isOpenGLCompositing()
+            || !renderTarget.framebuffer() || capture->samples.empty()) {
+            return true;
+        }
+        if (!m_activeCursorTexture || !capture->cursorShape.isValid()) {
+            return true;
+        }
+
+        paintTrail(renderTarget, viewport, capture->samples, capture->cursorShape, capture->hasHead, capture->headPos);
+
+        // Schedule an erasing frame so persistent PipeWire screencasts do not
+        // freeze on the trail if the physical output already finished erasing.
+        if (!currentDamage.isEmpty()) {
+            effects->addRepaint(currentDamage);
+        }
         return true;
     }
 
@@ -438,7 +607,7 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
     frame.previousDamage = currentDamage;
     frame.damage = Region();
 
-    if (!m_enabled || !effects->isOpenGLCompositing() || frame.samples.empty()) {
+    if (!m_enabled || !effects->isOpenGLCompositing() || !renderTarget.framebuffer() || frame.samples.empty()) {
         return true;
     }
 
@@ -446,15 +615,34 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
         return true;
     }
 
-    const double scale = viewport.scale();
-    const QSizeF deviceSize = frame.cursorShape.size * scale;
-    if (deviceSize.isEmpty()) {
-        return true;
-    }
-    const QPointF deviceHotspot = frame.cursorShape.hotspot * scale;
-    const QMatrix4x4 projection = viewport.projectionMatrix();
+    selfCheckBefore(currentDamage, viewport.scale(), renderTarget.size());
+    paintTrail(renderTarget, viewport, frame.samples, frame.cursorShape, frame.hasHead, frame.headPos);
 
-    selfCheckBefore(currentDamage, scale, renderTarget.size());
+    // Schedule the single erasing frame so the trail disappears as soon as the
+    // pointer comes to rest.
+    if (!currentDamage.isEmpty()) {
+        effects->addRepaint(currentDamage);
+    }
+
+    selfCheckAfter();
+    reportFrameStats(frame.samples.size());
+    return true;
+}
+
+void TrailEffect::paintTrail(const RenderTarget &renderTarget,
+                             const RenderViewport &viewport,
+                             const std::vector<Trail::Sample> &samples,
+                             const Trail::CursorShape &cursorShape,
+                             bool hasHead,
+                             const QPointF &headPos)
+{
+    const double scale = viewport.scale();
+    const QSizeF deviceSize = cursorShape.size * scale;
+    if (deviceSize.isEmpty()) {
+        return;
+    }
+    const QPointF deviceHotspot = cursorShape.hotspot * scale;
+    const QMatrix4x4 projection = viewport.projectionMatrix();
 
     const GLboolean blendWasEnabled = glIsEnabled(GL_BLEND);
     GLint previousSource = GL_ONE;
@@ -476,16 +664,16 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
         const float width = float(deviceSize.width());
         const float height = float(deviceSize.height());
 
-        const std::size_t sampleCount = frame.samples.size();
+        const std::size_t sampleCount = samples.size();
         // When the real cursor is visible it occupies k = 0 (opacity 1.0), so
         // the trail samples ordered newest-to-oldest take k = 1 .. n - 1.
-        const std::size_t headOffset = frame.hasHead ? 1 : 0;
+        const std::size_t headOffset = hasHead ? 1 : 0;
         const std::size_t totalCursors = sampleCount + headOffset;
 
         m_vertices3D.clear();
         m_vertices3D.reserve(sampleCount * 6);
         for (std::size_t i = 0; i < sampleCount; ++i) {
-            const Trail::Sample &sample = frame.samples[i];
+            const Trail::Sample &sample = samples[i];
             const std::size_t k = (sampleCount - 1 - i) + headOffset;
             const float x0 = float(sample.x * scale - deviceHotspot.x());
             const float y0 = float(sample.y * scale - deviceHotspot.y());
@@ -514,13 +702,13 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
         if (m_locTextureMatrix >= 0) {
             m_trailShader->setUniform(m_locTextureMatrix, texMatrix);
         }
-        const bool maskCursor = frame.hasHead && width > 0.0f && height > 0.0f;
+        const bool maskCursor = hasHead && width > 0.0f && height > 0.0f;
         if (m_locMaskCursor >= 0) {
             m_trailShader->setUniform(m_locMaskCursor, maskCursor ? 1 : 0);
         }
         if (maskCursor) {
-            const QVector2D headOrigin(float(frame.headPos.x() * scale - deviceHotspot.x()),
-                                       float(frame.headPos.y() * scale - deviceHotspot.y()));
+            const QVector2D headOrigin(float(headPos.x() * scale - deviceHotspot.x()),
+                                       float(headPos.y() * scale - deviceHotspot.y()));
             const QVector2D invSize(1.0f / width, 1.0f / height);
             if (m_locCursorOrigin >= 0) {
                 m_trailShader->setUniform(m_locCursorOrigin, headOrigin);
@@ -537,28 +725,18 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
         vbo->render(GL_TRIANGLES);
         m_activeCursorTexture->unbind();
     } else {
-        paintFallback(renderTarget, projection, frame, scale, deviceSize, deviceHotspot);
+        paintFallback(renderTarget, projection, samples, hasHead, scale, deviceSize, deviceHotspot);
     }
 
     glBlendFunc(previousSource, previousDestination);
     if (!blendWasEnabled) {
         glDisable(GL_BLEND);
     }
-
-    // Schedule the single erasing frame so the trail disappears as soon as the
-    // pointer comes to rest.
-    if (!currentDamage.isEmpty()) {
-        effects->addRepaint(currentDamage);
-    }
-
-    selfCheckAfter();
-    reportFrameStats(frame.samples.size());
-    return true;
 }
 
 void TrailEffect::postPaintScreen()
 {
-    // If direct scanout bypassed paintScreen() for this output pass, drop the
+    // If direct scanout or an aborted pass bypassed paintScreen(), drop the
     // unrendered per-frame damage so isActive() does not stay stuck true.
     if (m_currentScreen) {
         if (OutputFrameState *frame = findFrame(m_currentScreen)) {
@@ -567,12 +745,20 @@ void TrailEffect::postPaintScreen()
         }
         m_currentScreen = nullptr;
     }
+    if (m_currentCaptureView) {
+        if (CaptureViewState *capture = findCaptureView(m_currentCaptureView)) {
+            capture->damage = Region();
+            capture->samples.clear();
+        }
+        m_currentCaptureView = nullptr;
+    }
     effects->postPaintScreen();
 }
 
 void TrailEffect::paintFallback(const RenderTarget &renderTarget,
                                 const QMatrix4x4 &projection,
-                                const OutputFrameState &frame,
+                                const std::vector<Trail::Sample> &samples,
+                                bool hasHead,
                                 double scale,
                                 const QSizeF &deviceSize,
                                 const QPointF &deviceHotspot)
@@ -589,8 +775,8 @@ void TrailEffect::paintFallback(const RenderTarget &renderTarget,
         const float height = float(deviceSize.height());
 
         m_vertices2D.clear();
-        m_vertices2D.reserve(frame.samples.size() * 6);
-        for (const Trail::Sample &sample : frame.samples) {
+        m_vertices2D.reserve(samples.size() * 6);
+        for (const Trail::Sample &sample : samples) {
             const float x0 = float(sample.x * scale - deviceHotspot.x());
             const float y0 = float(sample.y * scale - deviceHotspot.y());
             const float x1 = x0 + width;
@@ -624,11 +810,11 @@ void TrailEffect::paintFallback(const RenderTarget &renderTarget,
 
     ShaderBinder shader(ShaderTrait::MapTexture | ShaderTrait::Modulate | ShaderTrait::TransformColorspace);
     shader.shader()->setColorspaceUniforms(ColorDescription::sRGB, renderTarget.colorDescription(), RenderingIntent::Perceptual);
-    const std::size_t sampleCount = frame.samples.size();
-    const std::size_t headOffset = frame.hasHead ? 1 : 0;
+    const std::size_t sampleCount = samples.size();
+    const std::size_t headOffset = hasHead ? 1 : 0;
     const std::size_t totalCursors = sampleCount + headOffset;
     for (std::size_t i = 0; i < sampleCount; ++i) {
-        const Trail::Sample &sample = frame.samples[i];
+        const Trail::Sample &sample = samples[i];
         const std::size_t k = (sampleCount - 1 - i) + headOffset;
         const float alpha = Trail::fractalSampleOpacity(k, totalCursors, m_levelOpacities);
         QMatrix4x4 mvp = projection;
@@ -992,12 +1178,17 @@ bool TrailEffect::isOutputRenderPass(LogicalOutput *screen) const
 
 bool TrailEffect::isActive() const
 {
-    if (!m_enabled) {
-        return false;
-    }
     for (const OutputEntry &entry : m_frames) {
         const OutputFrameState &frame = *entry.state;
-        if (!frame.ring.empty() || !frame.previousDamage.isEmpty() || !frame.damage.isEmpty()) {
+        if (!frame.previousDamage.isEmpty() || !frame.damage.isEmpty()) {
+            return true;
+        }
+        if (m_enabled && !frame.ring.empty()) {
+            return true;
+        }
+    }
+    for (const std::unique_ptr<CaptureViewState> &capture : m_captureViews) {
+        if (!capture->previousDamage.isEmpty() || !capture->damage.isEmpty()) {
             return true;
         }
     }
