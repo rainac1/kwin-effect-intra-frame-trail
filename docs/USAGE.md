@@ -95,12 +95,9 @@ That live call requires the running KWin to have the plugin on Qt's plugin path.
 | `SampleStride` | `1` | Keep one out of every `N` samples |
 | `BlockDirectScanout` | `false` | Force compositing over fullscreen direct-scanout windows (also disables hardware cursor plane while active) |
 | `IncludeInCapture` | `true` | Render the trail into PipeWire screencasts and screenshots using an isolated capture path (color pickers are always excluded) |
-| `Fade` | `true` | Enable width-of-zero hierarchical opacity (`L = m - ctz(k)`) |
-| `FadeMode` | `geometric` | Attenuation curve per level: `geometric` (`pow(FadeBase, -L)`) or `beer-lambert` (`1 - exp(-FadeOpticalDepth * 2^-L)`) |
+| `Fade` | `true` | Enable width-of-zero hierarchical opacity (`L = m - ctz(k)`) with fixed 2.2 inverse-gamma compensation (`pow(p, 1 / 2.2)`) |
+| `FadeMode` | `geometric` | Attenuation curve per level (`geometric`: `pow(FadeBase, -L)`) |
 | `FadeBase` | `1.618` | Base `b` (`>= 1.0`) for `geometric` mode (`1.0` is full opacity) |
-| `FadeOpticalDepth` | `2.0` | Reference optical thickness `τ0` (`>= 0.0`) for `beer-lambert` mode (`τ(L) = τ0 * 2^-L`) |
-| `FadeGammaCompensation` | `true` | Apply sRGB inverse-gamma compensation `pow(p, 1 / FadeGamma)` to final opacity |
-| `FadeGamma` | `2.2` | Gamma exponent (`0.1`–`10.0`) for `FadeGammaCompensation` |
 
 ```bash
 kwriteconfig6 --file kwinrc --group Effect-trail --key MaxSamples 128

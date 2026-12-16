@@ -69,13 +69,6 @@ constexpr bool kDefaultFadeEnabled = true;
 constexpr double kDefaultFadeBase = 1.618;
 constexpr double kMinFadeBase = 1.0;
 constexpr double kMaxFadeBase = 16.0;
-constexpr double kDefaultFadeOpticalDepth = 2.0;
-constexpr double kMinFadeOpticalDepth = 0.0;
-constexpr double kMaxFadeOpticalDepth = 16.0;
-constexpr bool kDefaultFadeGammaCompensation = true;
-constexpr double kDefaultFadeGamma = 2.2;
-constexpr double kMinFadeGamma = 0.1;
-constexpr double kMaxFadeGamma = 10.0;
 
 constexpr std::size_t kRingCapacity = 1024;
 constexpr std::size_t kMaxCachedTextures = 32;
@@ -127,11 +120,6 @@ Trail::FadeMode parseFadeMode(const QString &value)
     const QString normalized = value.trimmed().toLower();
     if (normalized.isEmpty() || normalized == QLatin1String("geometric")) {
         return Trail::FadeMode::Geometric;
-    }
-    if (normalized == QLatin1String("beer-lambert")
-        || normalized == QLatin1String("beerlambert")
-        || normalized == QLatin1String("beer_lambert")) {
-        return Trail::FadeMode::BeerLambert;
     }
     qCWarning(TRAIL) << "unknown FadeMode" << value << "; falling back to geometric";
     return Trail::FadeMode::Geometric;
@@ -296,10 +284,6 @@ void TrailEffect::reconfigure(ReconfigureFlags flags)
     m_fade.enabled = config.readEntry("Fade", kDefaultFadeEnabled);
     m_fade.mode = parseFadeMode(config.readEntry("FadeMode", QStringLiteral("geometric")));
     m_fade.base = std::clamp(config.readEntry("FadeBase", kDefaultFadeBase), kMinFadeBase, kMaxFadeBase);
-    m_fade.opticalDepth = std::clamp(config.readEntry("FadeOpticalDepth", kDefaultFadeOpticalDepth),
-                                     kMinFadeOpticalDepth, kMaxFadeOpticalDepth);
-    m_fade.gammaCompensation = config.readEntry("FadeGammaCompensation", kDefaultFadeGammaCompensation);
-    m_fade.gamma = std::clamp(config.readEntry("FadeGamma", kDefaultFadeGamma), kMinFadeGamma, kMaxFadeGamma);
     m_levelOpacities = Trail::buildLevelOpacities(m_fade);
 
     // Outputs that already exist must have a buffer before the first motion

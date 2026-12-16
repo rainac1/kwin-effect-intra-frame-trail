@@ -158,24 +158,17 @@ double levelPerceivedBrightness(int level, const FractalOpacityConfig &config) n
             return 1.0;
         }
         return std::clamp(std::pow(config.base, -double(level)), 0.0, 1.0);
-    case FadeMode::BeerLambert: {
-        if (config.opticalDepth <= 0.0) {
-            return 0.0;
-        }
-        const double tau = config.opticalDepth * std::exp2(-double(level));
-        return std::clamp(1.0 - std::exp(-tau), 0.0, 1.0);
-    }
     }
     return 1.0;
 }
 
-double applyGammaCompensation(double brightness, const FractalOpacityConfig &config) noexcept
+double applyGammaCompensation(double brightness) noexcept
 {
     const double clamped = std::clamp(brightness, 0.0, 1.0);
-    if (!config.gammaCompensation || config.gamma <= 0.0 || clamped <= 0.0 || clamped >= 1.0) {
+    if (clamped <= 0.0 || clamped >= 1.0) {
         return clamped;
     }
-    return std::clamp(std::pow(clamped, 1.0 / config.gamma), 0.0, 1.0);
+    return std::clamp(std::pow(clamped, 1.0 / kFadeGamma), 0.0, 1.0);
 }
 
 LevelOpacityTable buildLevelOpacities(const FractalOpacityConfig &config) noexcept
@@ -184,7 +177,7 @@ LevelOpacityTable buildLevelOpacities(const FractalOpacityConfig &config) noexce
     table[0] = 1.0f;
     for (int level = 1; level < int(kMaxFadeLevels); ++level) {
         const double brightness = levelPerceivedBrightness(level, config);
-        table[std::size_t(level)] = float(applyGammaCompensation(brightness, config));
+        table[std::size_t(level)] = float(applyGammaCompensation(brightness));
     }
     return table;
 }
@@ -199,7 +192,7 @@ float fractalSampleOpacity(std::size_t k, std::size_t totalCount, const FractalO
 {
     const int level = fractalSampleLevel(k, totalCount);
     const double brightness = levelPerceivedBrightness(level, config);
-    return float(applyGammaCompensation(brightness, config));
+    return float(applyGammaCompensation(brightness));
 }
 
 QRectF cursorRect(const Sample &sample, const CursorShape &shape)

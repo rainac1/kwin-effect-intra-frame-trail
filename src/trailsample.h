@@ -156,7 +156,6 @@ struct CursorShape
 enum class FadeMode
 {
     Geometric,
-    BeerLambert,
 };
 
 /**
@@ -164,6 +163,9 @@ enum class FadeMode
  * Level 0 is the primary cursor; levels 1..m correspond to m - ctz(k).
  */
 inline constexpr std::size_t kMaxFadeLevels = 65;
+
+/** Fixed sRGB inverse-gamma exponent used for linear-space opacity compensation. */
+inline constexpr double kFadeGamma = 2.2;
 
 /** Precomputed opacity table indexed by hierarchy level (0 .. kMaxFadeLevels - 1). */
 using LevelOpacityTable = std::array<float, kMaxFadeLevels>;
@@ -176,19 +178,15 @@ using LevelOpacityTable = std::array<float, kMaxFadeLevels>;
  * m = floor(log2(n - 1)) + 1 = bit_width(n - 1) and v = countr_zero(k),
  * cursor k belongs to level L = m - v in [1, m]. Each level maps to a preset
  * perceived brightness p(L):
- * - Geometric:   p(L) = pow(base, -L)
- * - BeerLambert: p(L) = 1 - exp(-opticalDepth * 2^-L)
- * When gammaCompensation is enabled, the final opacity applies inverse-gamma
- * compensation pow(p(L), 1 / gamma) for sRGB alpha blending.
+ * - Geometric: p(L) = pow(base, -L)
+ * Final opacity always applies fixed 2.2 inverse-gamma compensation
+ * pow(p(L), 1 / 2.2) for sRGB alpha blending.
  */
 struct FractalOpacityConfig
 {
     bool enabled = true;
     FadeMode mode = FadeMode::Geometric;
     double base = 1.618;
-    double opticalDepth = 2.0;
-    bool gammaCompensation = true;
-    double gamma = 2.2;
 };
 
 /**
@@ -204,9 +202,9 @@ int fractalSampleLevel(std::size_t k, std::size_t totalCount) noexcept;
 double levelPerceivedBrightness(int level, const FractalOpacityConfig &config) noexcept;
 
 /**
- * Apply sRGB inverse-gamma compensation pow(brightness, 1 / gamma) when enabled.
+ * Apply fixed sRGB inverse-gamma compensation pow(brightness, 1 / kFadeGamma).
  */
-double applyGammaCompensation(double brightness, const FractalOpacityConfig &config) noexcept;
+double applyGammaCompensation(double brightness) noexcept;
 
 /**
  * Precompute the final opacity lookup table for every hierarchy level

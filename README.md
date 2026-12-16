@@ -144,9 +144,6 @@ IncludeInCapture=true
 Fade=true
 FadeMode=geometric
 FadeBase=1.618
-FadeOpticalDepth=2.0
-FadeGammaCompensation=true
-FadeGamma=2.2
 ```
 
 The trail is always exactly one frame long: the effect draws every sample the pointer produced since the previous frame.
@@ -156,8 +153,7 @@ The trail is always exactly one frame long: the effect draws every sample the po
 - `IncludeInCapture` (`true` by default) renders the trail into PipeWire screencasts (OBS, Spectacle video, screen sharing) and screenshots using an isolated non-destructive sample history and per-capture-view damage tracking, without disturbing physical outputs. Tiny targets such as color pickers are always excluded. Set to `false` to omit the trail from captures.
 - `Fade` (`true` by default) enables width-of-zero hierarchical opacity across the frame's `n` cursors (numbered `0` to `n - 1` from newest to oldest): cursor `0` sits at level `0` (opacity `1.0`), and with `m = floor(log2(n - 1)) + 1` and `v = ctz(k)` (`2^v = lowbit(k)`), cursor `k` (`1 <= k <= n - 1`) belongs to level `L = m - v` (`1 <= L <= m`). Each level computes a preset perceived brightness `p(L)`:
   - `FadeMode=geometric` (default): `p(L) = pow(FadeBase, -L)`, defaulting to `FadeBase=1.618`.
-  - `FadeMode=beer-lambert`: dyadic optical thickness `τ(L) = FadeOpticalDepth * 2^-L` (`FadeOpticalDepth=2.0` by default), `p(L) = 1 - exp(-τ(L))`, so overlapping samples at the same level add optical thickness naturally.
-- `FadeGammaCompensation` (`true` by default) applies inverse-gamma compensation `pow(p(L), 1 / FadeGamma)` (`FadeGamma=2.2` by default) to the final opacity so deeper levels remain visible under sRGB blending (with `FadeBase=1.618` and `FadeGamma=2.2`, `1.618^(1/2.2) ≈ 1.2445`). Setting `Fade=false` or `FadeBase=1.0` (in geometric mode) draws every copy at full opacity.
+  The final opacity always applies fixed 2.2 inverse-gamma compensation `pow(p(L), 1 / 2.2)` for linear-space blending under sRGB compositing (with `FadeBase=1.618`, `1.618^(1/2.2) ≈ 1.2445`). Setting `Fade=false` or `FadeBase=1.0` draws every copy at full opacity.
 
 KWin re-reads the `[Effect-trail]` settings when `kwinrc` changes; the `[Plugins] trailEnabled` switch is only read at session start (see [docs/USAGE.md](docs/USAGE.md)).
 
