@@ -61,7 +61,6 @@ constexpr Trail::TimeUs kMaxFrameIntervalUs = 100'000;
 constexpr Trail::TimeUs kMaxPlausibleEventAgeUs = 1'000'000;
 
 constexpr int kDefaultMaxSamples = 256;
-constexpr int kDefaultSampleStride = 1;
 constexpr bool kDefaultBlockDirectScanout = false;
 constexpr bool kDefaultIncludeInCapture = true;
 constexpr int kMinCaptureExtentPx = 16;
@@ -277,7 +276,6 @@ void TrailEffect::reconfigure(ReconfigureFlags flags)
     const KConfigGroup config = KSharedConfig::openConfig()->group(QStringLiteral("Effect-trail"));
     m_enabled = config.readEntry("Enabled", true);
     m_maxSamples = std::clamp(config.readEntry("MaxSamples", kDefaultMaxSamples), 1, int(kRingCapacity));
-    m_sampleStride = std::max(config.readEntry("SampleStride", kDefaultSampleStride), 1);
     m_blockDirectScanout = config.readEntry("BlockDirectScanout", kDefaultBlockDirectScanout);
     m_includeInCapture = config.readEntry("IncludeInCapture", kDefaultIncludeInCapture);
 
@@ -303,14 +301,6 @@ void TrailEffect::pointerMotion(PointerMotionEvent *event)
     if (!m_enabled) {
         return;
     }
-
-    // SampleStride drops the samples in between here, before they are buffered,
-    // so the trail is built from every m_sampleStride-th position only. One
-    // counter for the whole input stream, so every output sees the same points.
-    if (++m_strideCounter < m_sampleStride) {
-        return;
-    }
-    m_strideCounter = 0;
 
     const Trail::TimeUs now = monotonicNowUs();
 

@@ -249,14 +249,11 @@ Three things to check against it:
 | :--- | :--- | :--- |
 | `Enabled` | `true` | Runtime switch, independent of `[Plugins] trailEnabled` |
 | `MaxSamples` | `256` | Per-frame cursor cap |
-| `SampleStride` | `1` | Keep one out of every `N` samples, drop the rest |
 | `BlockDirectScanout` | `false` | Block direct scanout on active frames (`false` preserves hardware cursor plane and fullscreen direct scanout) |
 | `IncludeInCapture` | `true` | Render the trail into PipeWire screencasts and screenshots via an isolated non-destructive history and per-view damage state |
 | `Fade` | `true` | Enable width-of-zero hierarchical opacity across the frame's `n` cursors |
 | `FadeMode` | `geometric` | Per-level brightness curve (`geometric`: `pow(FadeBase, -L)`) |
 | `FadeBase` | `1.618` | Geometric decay base (`1.0`–`16.0`) per level `L = m - ctz(k)` |
-
-`SampleStride` is applied in `pointerMotion()`, before samples are pushed into the ring: the counter keeps one event out of every `N` and returns for the others, so dropped positions never reach a buffer and `prePaintScreen()` and the drawing code are unaffected. The whole input stream shares one counter, so every output keeps the same positions. A value below `1` is read as `1`, which keeps every sample.
 
 Enabling the effect itself uses `[Plugins] trailEnabled=true` plus a `loadEffect` D-Bus call, or the checkbox under **System Settings → Window Management → Desktop Effects**.
 

@@ -287,13 +287,6 @@ private:
     /** Upper bound on cursors drawn per frame. */
     int m_maxSamples = 256;
     /**
-     * Keep one out of every this many pointer samples. 1 keeps all of them;
-     * larger values drop the samples in between before they are buffered.
-     */
-    int m_sampleStride = 1;
-    /** Samples seen since the last one that was kept; see pointerMotion(). */
-    int m_strideCounter = 0;
-    /**
      * Whether to block direct scanout (and thus DRM cursor/overlay planes)
      * while a trail is active. Off by default to preserve the hardware cursor
      * plane and fullscreen direct scanout.

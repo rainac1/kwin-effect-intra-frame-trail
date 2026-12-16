@@ -92,7 +92,6 @@ That live call requires the running KWin to have the plugin on Qt's plugin path.
 | :--- | :--- | :--- |
 | `Enabled` | `true` | Runtime switch; does not unload the plugin |
 | `MaxSamples` | `256` | Per-frame draw budget |
-| `SampleStride` | `1` | Keep one out of every `N` samples |
 | `BlockDirectScanout` | `false` | Force compositing over fullscreen direct-scanout windows (also disables hardware cursor plane while active) |
 | `IncludeInCapture` | `true` | Render the trail into PipeWire screencasts and screenshots using an isolated capture path (color pickers are always excluded) |
 | `Fade` | `true` | Enable width-of-zero hierarchical opacity (`L = m - ctz(k)`) with fixed 2.2 inverse-gamma compensation (`pow(p, 1 / 2.2)`) |
@@ -101,7 +100,6 @@ That live call requires the running KWin to have the plugin on Qt's plugin path.
 
 ```bash
 kwriteconfig6 --file kwinrc --group Effect-trail --key MaxSamples 128
-kwriteconfig6 --file kwinrc --group Effect-trail --key SampleStride 4
 kwriteconfig6 --file kwinrc --group Effect-trail --key FadeBase 1.5
 ```
 
@@ -113,8 +111,6 @@ gdbus call --session --dest org.kde.KWin --object-path /Effects \
 ```
 
 The trail is always exactly one frame long: the effect draws every pointer sample produced since the previous frame, so flick the pointer to see it.
-
-`SampleStride` thins that trail out: it keeps one sample out of every `N` and drops the others as they arrive, so the drawn cursors are `N` times further apart while the trail still covers the same frame. Because the newest samples close to the real pointer can be dropped with them, raise it only as far as needed when the trail is too dense to read. Values below `1` fall back to `1`, which keeps every sample and is the default.
 
 ## Uninstall
 
