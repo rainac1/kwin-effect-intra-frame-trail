@@ -90,11 +90,14 @@ That live call requires the running KWin to have the plugin on Qt's plugin path.
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
-| `Enabled` | `true` | Runtime switch; does not unload the plugin |
-| `MaxSamples` | `256` | Per-frame draw budget |
+| `Enabled` | `true` | Master runtime switch; does not unload the plugin |
+| `ArrayEnabled` | `false` | Independently enable or disable the discrete cursor array trail |
+| `MotionBlurEnabled` | `false` | Independently enable or disable the 1-frame Multi-Tap Gather motion blur trail (layered on top of the cursor array when both are enabled) |
+| `MotionBlurOpacity` | `1.0` | Opacity multiplier (`>= 0.0`) for the motion blur trail; `1.0` preserves total integrated luminance and alpha coverage over the 1-frame path (often faint on thin cursors during fast flicks), while values `> 1.0` (e.g., `2.0`–`5.0`) boost visibility with coverage capped at `1.0` |
+| `MaxSamples` | `256` | Per-frame draw budget for the cursor array |
 | `BlockDirectScanout` | `false` | Force compositing over fullscreen direct-scanout windows (also disables hardware cursor plane while active) |
 | `IncludeInCapture` | `true` | Render the trail into PipeWire screencasts and screenshots using an isolated capture path (color pickers are always excluded) |
-| `Fade` | `true` | Enable width-of-zero hierarchical opacity (`L = m - ctz(k)`) with fixed 2.2 inverse-gamma compensation (`pow(p, 1 / 2.2)`) |
+| `Fade` | `true` | Enable width-of-zero hierarchical opacity (`L = m - ctz(k)`) with fixed 2.2 inverse-gamma (OETF) compensation (`pow(p, 1 / 2.2)`) for gamma-encoded framebuffer blending |
 | `FadeMode` | `geometric` | Attenuation curve per level (`geometric`: `pow(FadeBase, -L)`) |
 | `FadeBase` | `1.618` | Base `b` (`>= 1.0`) for `geometric` mode (`1.0` is full opacity) |
 
@@ -135,6 +138,8 @@ shakecursorEnabled=false
 
 [Effect-trail]
 Enabled=true
+ArrayEnabled=true
+MotionBlurEnabled=true
 MaxSamples=256
 EOF
 XDG_CONFIG_HOME="$RUNTIME_DIR/config" \
@@ -160,7 +165,7 @@ QT_LOGGING_RULES="kwin_effect_trail.debug=true" dbus-run-session kwin_wayland ..
 - **Effect missing from Desktop Effects, `isEffectSupported` is `false`:**
   The plugin is not on Qt's plugin path. Reinstall with `-DCMAKE_INSTALL_PREFIX=/usr`; Qt does not search `/usr/local`.
 - **`isEffectSupported` is `true`, but nothing is drawn:**
-  `[Effect-trail] Enabled` is `false`, or the session is not compositing with OpenGL.
+  `[Effect-trail] Enabled` is `false`, both `ArrayEnabled` and `MotionBlurEnabled` are `false`, or the session is not compositing with OpenGL.
 - **Listed but greyed out, log says `"has not matching plugin version"`:**
   Built against a different KWin version. Rebuild against the matching `kwin-devel` / `kwin-dev`.
 - **Rebuilt, but the running compositor still behaves the old way:**
@@ -181,6 +186,6 @@ QT_LOGGING_RULES="kwin_effect_trail.debug=true" dbus-run-session kwin_wayland ..
 | :--- | :--- |
 | `effect chain` | Effects run in sequence each frame; this one draws above windows |
 | `damage` | The region that has to be repainted; less damage, less power |
-| `output` / `scale` | A display; `logical coordinates * scale = device pixels` |
+| `output` / `scale` | A display; `logical coordinates * scale = scaled logical coordinates` (mapped to render-target device pixels by the viewport projection) |
 | `KPluginMetaData` | KDE plugin discovery metadata, embedded in `trail.so` |
 | `InputEventSpy` | Internal interface for observing input events without consuming them |

@@ -61,7 +61,7 @@ bool Effect::paintScreen(const RenderTarget &, const RenderViewport &,
 
 - **Coordinate spaces** are the main trap:
   - `ScreenPrePaintData::paint` is converted by the scene: `deviceDamage = view->mapToDeviceCoordinatesAligned(data.paint) & deviceRect()`. Add logical rects to `data.paint`.
-  - `viewport.projectionMatrix()` operates on device pixels; logical coordinates have to be multiplied by `viewport.scale()`. KWin's `mouseclick` does `(x + cx) * scale`.
+  - `viewport.projectionMatrix()` operates on scaled logical coordinates (`logical * viewport.scale()`), translating by `-scaledRenderRect.topLeft()` and applying the output transform to map into render-target framebuffer pixels. KWin's `mouseclick` similarly scales logical positions by `scale`.
 - **Effect chain order:** The effect called first draws last, because every effect delegates onwards through `effects->paintScreen()`. Returning `0` from `requestedEffectChainPosition()` therefore means "called first, drawn on top", matching `mouseclick` and `touchpoints`. Drawing happens after the delegation, so the trail sits above windows.
 - **Failure propagation:** Since 6.8, `EffectsHandler::paintScreen()` and `Effect::paintScreen()` return `bool`: `false` means the scene could not be painted (for example, after a GPU reset), and every effect must stop rendering immediately. The delegation result is therefore checked before drawing and returned to the caller; otherwise the trail would be drawn into a target the scene never reached.
 - **Cursor geometry:** Copied from `scene/cursoritem.cpp` to stay aligned with the real cursor: `position - hotspot`, size `image.size() / devicePixelRatio()`.
@@ -70,7 +70,7 @@ bool Effect::paintScreen(const RenderTarget &, const RenderViewport &,
 ### 2.5 Textures and blending
 
 - `GLTexture::upload(QImage)` sets the content transform to `OutputTransform::FlipY`, and `GLTexture::render()` handles the texture matrix and the Y flip—the same path `magnifier` uses, so no hand-rolled texcoords are needed.
-- Cursor images upload as premultiplied ARGB and must blend premultiplied: `glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`, matching the scene renderer (`scene/itemrenderer_opengl.cpp`). The wrong blend function leaves dark fringes.
+- Cursor images upload as premultiplied RGBA and must blend with Porter-Duff `source-over` for premultiplied alpha (`glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`), matching the scene renderer (`scene/itemrenderer_opengl.cpp`). The wrong blend function leaves dark fringes.
 - The image uploads only when it changes (`QImage::cacheKey()`), for example when the pointer switches between arrow and text cursor.
 - Color management is part of the draw, not the upload. The shader uses `ShaderTrait::MapTexture | ShaderTrait::TransformColorspace` and every draw sets `shader->setColorspaceUniforms(ColorDescription::sRGB, renderTarget.colorDescription(), RenderingIntent::Perceptual)`, the same pattern `startupfeedback` and `offscreeneffect` use. Drawing with a plain `MapTexture` shader wrote raw sRGB into the target, ignoring display brightness (`CreateColorDescription()` folds brightness, dimming, and HDR into the output's reference luminance, and only converting to the target's description applies it). On an HDR output, the untransformed write was also far too dark.
 
@@ -112,12 +112,14 @@ input/main thread                          main thread, once per frame, per outp
                                        +----------------v----------------+
                                        | paintScreen                     |
                                        |  effects->paintScreen(...)      |
-                                       |  ShaderBinder(MapTexture        |
-                                       |    + TransformColorspace)       |
-                                       |  setColorspaceUniforms(sRGB,    |
-                                       |    target)                      |
-                                       |  per sample: MVP translate, draw|
-                                       |  save/restore blend state       |
+                                       |  1. ArrayTrailRenderer:         |
+                                       |     batched GL_TRIANGLES draw   |
+                                       |     (per-sample fade + head mask)|
+                                       |  2. MotionBlurRenderer:         |
+                                       |     local bg blit + single quad |
+                                       |     Multi-Tap Gather in linear  |
+                                       |     luminance (source-over)     |
+                                       |  save/restore GL blend state    |
                                        +---------------------------------+
 ```
 
@@ -125,8 +127,13 @@ Every output is painted in its own pass, with its own viewport, scale, and damag
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/trailsample.{h,cpp}` | Sample struct, ring buffer, cursor rect geometry (no KWin or GL dependencies; unit-testable) |
-| `src/traileffect.{h,cpp}` | `Effect` + `InputEventSpy`, GL drawing, damage, configuration |
+| `src/trailsample.{h,cpp}` | Sample struct (including `warp`), ring buffer, non-destructive capture history, cursor rect geometry (no KWin or GL dependencies; unit-testable) |
+| `src/trailrenderer.h` | Shared `Trail::FrameInput` and `KWin::TrailRenderContext` contracts decoupling renderers from each other |
+| `src/arraytrailmath.{h,cpp}` | Width-of-zero hierarchical opacity math for the cursor array (no KWin or GL dependencies; unit-testable) |
+| `src/arraytrailrenderer.{h,cpp}` | Independent cursor array renderer: config, per-view samples/damage, batched GLSL shader + fallback |
+| `src/motionblurmath.{h,cpp}` | 1-frame polyline stitching, warp breaks, idle-to-motion step synthesis, RDP simplification, swept rects (no KWin or GL dependencies; unit-testable) |
+| `src/motionblurrenderer.{h,cpp}` | Independent Slab-Clipped Local Multi-Tap Gather renderer with local background blit for true linear-space compositing |
+| `src/traileffect.{h,cpp}` | `Effect` + `InputEventSpy`, cursor texture cache, VRR/capture routing, damage orchestration (paints array first, motion blur second) |
 | `src/main.cpp` | Plugin factory |
 | `src/metadata.json` | Embedded metadata |
 
@@ -172,7 +179,7 @@ class SampleRing {          // fixed capacity 1024, power of two, masked modulo
 | Scanout blocked briefly | `blocksDirectScanout()` returns `true` only for the frames that draw or erase a trail ([6.3](#63-direct-scanout-is-blocked-per-frame-not-by-a-timer)), not for a time window after the last sample; a still pointer leaves a fullscreen window on its own plane |
 | Minimal GL state churn | Only blend enable and blend function are saved and restored; shaders go through `ShaderBinder` RAII push/pop |
 
-**Per-frame cost:** `collect()` performs at most 1024 comparisons; drawing is `N` uniform updates and `N` draw calls, where `N = sample rate / refresh rate`, typically at most 20 and capped by `MaxSamples`. At 1000 Hz and 60 Hz that is about 17 draw calls per frame; pixel fill dominates.
+**Per-frame cost:** `collect()` performs at most 1024 comparisons. When enabled, `ArrayTrailRenderer` batches all samples (capped by `MaxSamples`) into a single `GL_TRIANGLES` draw call, and `MotionBlurRenderer` performs one local background blit plus a single bounding-quad draw call using slab-clipped Multi-Tap Gather; pixel fill dominates.
 
 ### 6.1 Damage and drawing must share one source
 
@@ -225,7 +232,7 @@ The pointer stutters in that situation with the effect disabled as well—it is 
 There are no automated tests. Verification means running the plugin:
 
 - A nested `kwin_wayland` under `dbus-run-session` with its own `XDG_CONFIG_HOME` and `QT_LOGGING_RULES` starts an isolated compositor with its own D-Bus, config, and socket—leaving the host untouched and printing logs to the terminal (see [USAGE.md](USAGE.md#nested-session)).
-- `TRAIL_KWIN_SELFCHECK=1` makes the effect `glReadPixels` the same region before and after drawing and count the changed pixels. Captures do not include the overlay ([2.7](#27-screenshots-and-screencasts-do-not-include-the-overlay)), so this is the only automatic proof that pixels were written.
+- `TRAIL_KWIN_SELFCHECK=1` makes the effect `glReadPixels` the same region before and after drawing and count the changed pixels, providing an automatic check that output-pass framebuffer writes occurred (capture passes use the isolated path described in [2.7](#27-screenshots-and-screencasts-use-an-isolated-capture-path)).
 
 Measured once on a 1280×720 output with a host fractional scale of 1.75 (2240×1260 device pixels):
 
@@ -247,24 +254,28 @@ Three things to check against it:
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
-| `Enabled` | `true` | Runtime switch, independent of `[Plugins] trailEnabled` |
-| `MaxSamples` | `256` | Per-frame cursor cap |
+| `Enabled` | `true` | Master runtime switch, independent of `[Plugins] trailEnabled` |
+| `ArrayEnabled` | `false` | Independent switch for the discrete cursor array trail |
+| `MotionBlurEnabled` | `false` | Independent switch for the 1-frame Multi-Tap Gather motion blur trail (layered on top of the cursor array when both are enabled) |
+| `MotionBlurOpacity` | `1.0` | Opacity multiplier (`>= 0.0`) for the motion blur trail; values `> 1.0` boost alpha coverage capped at `1.0` before head masking |
+| `MaxSamples` | `256` | Per-frame cursor array cap |
 | `BlockDirectScanout` | `false` | Block direct scanout on active frames (`false` preserves hardware cursor plane and fullscreen direct scanout) |
 | `IncludeInCapture` | `true` | Render the trail into PipeWire screencasts and screenshots via an isolated non-destructive history and per-view damage state |
 | `Fade` | `true` | Enable width-of-zero hierarchical opacity across the frame's `n` cursors |
-| `FadeMode` | `geometric` | Per-level brightness curve (`geometric`: `pow(FadeBase, -L)`) |
+| `FadeMode` | `geometric` | Per-level linear opacity curve (`geometric`: `pow(FadeBase, -L)`) |
 | `FadeBase` | `1.618` | Geometric decay base (`1.0`–`16.0`) per level `L = m - ctz(k)` |
 
 Enabling the effect itself uses `[Plugins] trailEnabled=true` plus a `loadEffect` D-Bus call, or the checkbox under **System Settings → Window Management → Desktop Effects**.
 
 ## 9. Known limits and future work
 
-1. **Multiple outputs:** Every output owns its own sample buffer and damage (`std::map<LogicalOutput*, OutputFrameState>`), because KWin paints each output in its own pass with its own viewport, scale, and damage region. A single shared ring let the output that happened to be painted first consume the samples of all the others, so only one monitor ever showed a trail. `pointerMotion()` pushes each sample into every known output's ring; entries are created in `reconfigure()` and on `screenAdded()`, and removed on `screenRemoved()`. Mixed-scaling setups still use one cursor texture, so a trail on an output whose scale differs from the one the pointer is on is drawn with that output's scale from a texture grabbed for the pointer's output; the geometry is correct, only the sampling resolution is not always optimal.
+1. **Multiple outputs:** Every output owns its own sample buffer and damage (`std::vector<OutputEntry>`), because KWin paints each output in its own pass with its own viewport, scale, and damage region. A single shared ring let the output that happened to be painted first consume the samples of all the others, so only one monitor ever showed a trail. `pointerMotion()` pushes each sample into every known output's ring; entries are created in `reconfigure()` and on `screenAdded()`, and removed on `screenRemoved()`. Mixed-scaling setups still use one cursor texture, so a trail on an output whose scale differs from the one the pointer is on is drawn with that output's scale from a texture grabbed for the pointer's output; the geometry is correct, only the sampling resolution is not always optimal.
 2. **Draw call count:** All samples in a frame are batched into a single `GLVertexBuffer` `GL_TRIANGLES` draw call (`GLVertex3D`, carrying per-sample opacity in `position.z`), using a custom shader that `#include "colormanagement.glsl"` and discards transparent texels before colorspace conversion. If compilation ever fails, the effect falls back to KWin's built-in shaders.
-3. **Layered fractal opacity:** Controlled by `Fade` (default `true`), `FadeMode` (default `geometric`), and `FadeBase` (default `1.618`, clamped to `[1.0, 16.0]`). Within a frame of `n` cursors numbered `k = 0 .. n - 1` from newest to oldest (with the real pointer occupying `k = 0` at level `0`, opacity `1.0`), `m = floor(log2(n - 1)) + 1 = bit_width(n - 1)` and cursor `k >= 1` maps via its trailing-zero width `v = ctz(k)` to level `L = m - v` (`1 <= L <= m`). Each level computes a preset perceived brightness `p(L) = pow(FadeBase, -L)` and always applies fixed 2.2 inverse-gamma compensation `pow(p(L), 1 / 2.2)` to account for sRGB blending.
+3. **Layered fractal opacity:** Controlled by `Fade` (default `true`), `FadeMode` (default `geometric`), and `FadeBase` (default `1.618`, clamped to `[1.0, 16.0]`). Within a frame of `n` cursors numbered `k = 0 .. n - 1` from newest to oldest (with the real pointer occupying `k = 0` at level `0`, opacity `1.0`), `m = floor(log2(n - 1)) + 1 = bit_width(n - 1)` and cursor `k >= 1` maps via its trailing-zero width `v = ctz(k)` to level `L = m - v` (`1 <= L <= m`). Each level computes a linear opacity weight `p(L) = pow(FadeBase, -L)` and always applies fixed 2.2 inverse-gamma (OETF) compensation `pow(p(L), 1 / 2.2)` to compensate for blending directly in a gamma-encoded (non-linear) framebuffer.
 4. **No KCM:** Configuration is `kwinrc`-only.
 5. **`InputEventSpy` API stability:** Undocumented effect API, isolated in one callback so it can be swapped. `cursorGeometryChanged()` and the zero-readback cursor paths use `Cursors::self()`, `ShapeCursorSource`, `SurfaceCursorSource`, and `WorkspaceScene::cursorItem()` from KWin's installed headers (`ShapeCursorSource` uses a 32-entry LRU texture cache; `SurfaceCursorSource` renders directly into a reusable GPU FBO with no `glReadPixels` stall, falling back to `effects->cursorImage()` if unavailable).
 6. **Bottom edge with Edge in fullscreen on a fractional scale:** With `BlockDirectScanout=false` (the default), fullscreen clients stay on their own plane and the hardware cursor plane is preserved; the issue only applies when `BlockDirectScanout=true` is explicitly enabled.
 7. **`TRAIL_KWIN_SELFCHECK`:** Remains in the code, off by default, with the environment variable read once at construction. It is the only automatic way to verify overlay pixels, at the cost of a synchronous `glReadPixels` stall.
 8. **Newest sample overdraw:** Samples sitting at the exact current pointer position are omitted before damage calculation, and the batched fragment shader masks every remaining trail fragment by `(1.0 - headCursorAlpha)` using the cursor texture itself. On hardware-cursor setups (`BlockDirectScanout=false`), the real cursor also sits above the primary plane in display hardware.
 9. **Fullscreen plane compositing:** `BlockDirectScanout` defaults to `false`, so fullscreen videos and games stay on zero-copy direct scanout and the hardware cursor stays on its own plane. Set `BlockDirectScanout=true` if you want the trail drawn above fullscreen direct-scanout windows (at the cost of pulling them and the cursor off their planes while moving).
+10. **Decoupled 1-frame motion blur (`MotionBlurRenderer`):** Controlled independently via `MotionBlurEnabled` (default `false`) and `MotionBlurOpacity` (default `1.0`, any value `>= 0.0`, with alpha coverage capped at `1.0` before head-cursor alpha masking so values `> 1.0` boost visibility without distorting cursor color), with zero cross-dependency on `ArrayTrailRenderer`. Each output and capture view maintains its own persistent `MotionBlurAnchor` so frame `k` connects seamlessly head-to-tail from frame `k - 1`'s end position through all intra-frame samples to the current cursor head (breaking cleanly across pointer warps, VRR, or hidden cursors, and synthesizing a natural step duration when starting from rest to avoid an artificial bright afterimage at the resting position). High-polling-rate paths above 64 vertices are simplified via Ramer-Douglas-Peucker while preserving exact endpoints and timestamps. The fragment shader performs Slab-Clipped Local Multi-Tap Gather at ~1 device-pixel spacing strictly inside each segment's analytic cursor-box overlap interval, accumulating taps in linear luminance (nits) in destination primaries (`sourceEncodingToNitsInDestinationColorspace`), masking out the real cursor's alpha silhouette (`1.0 - headCursor.a`), and performing linear-light Porter-Duff `source-over` compositing against a locally blitted background patch (`GLFramebuffer::blitFromRenderTarget` + `encodingToNits` -> premultiplied `source-over` in linear nits -> `nitsToDestinationEncoding` with `GL_BLEND` disabled). When both features are enabled, `TrailEffect::paintScreen()` always renders the cursor array first and motion blur second (on top).

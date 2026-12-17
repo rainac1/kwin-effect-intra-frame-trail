@@ -1,10 +1,11 @@
 #pragma once
 
+#include "arraytrailrenderer.h"
+#include "motionblurrenderer.h"
 #include "trailsample.h"
 
 #include <kwin/effect/effect.h>
 #include <kwin/input_event_spy.h>
-#include <kwin/opengl/glvertexbuffer.h>
 
 #include <QImage>
 #include <QPointF>
@@ -20,28 +21,20 @@ namespace KWin
 class Cursor;
 class CursorSource;
 class GLFramebuffer;
-class GLShader;
 class GLTexture;
 
 /**
- * Renders the current pointer image at every position that the pointer was
- * sampled at during the previous frame.
+ * Coordinates intra-frame pointer sampling, cursor texture caching, damage
+ * tracking, and independent trail renderers (motion blur + cursor array).
  *
- * Samples are taken from the input event stream (KWin::InputEventSpy), which is
- * the only way to observe them: KWin exposes the current pointer position and
- * individual input events, but keeps no history itself. The samples are stored
- * in a bounded ring buffer and consumed once per frame, so a sample is drawn in
- * the very next frame after it was produced and never delayed further.
- *
- * The effect runs in the compositor process, on the compositor's main thread:
- * both the sampling callback and the frame painting are driven by KWin's event
- * loop, which is what keeps the latency at one frame without any cross-thread
- * hand-off.
- *
- * Every output owns its own sample buffer and frame state. The pointer is a
- * single global device, but each output is painted in its own pass with its own
- * viewport, scale and damage region; sharing one buffer would let whichever
- * output happens to be painted first consume the samples of all the others.
+ * Samples are taken from the input event stream (KWin::InputEventSpy), stored
+ * in per-output ring buffers (and a non-destructive history for capture views),
+ * and dispatched once per frame to each enabled trail renderer:
+ * 1. ArrayTrailRenderer (underneath)
+ * 2. MotionBlurRenderer (on top of cursor array)
+ * Both renderers are completely decoupled and independently toggleable, and
+ * both act strictly as companion trails behind the real hardware/software
+ * cursor.
  */
 class TrailEffect : public Effect, public InputEventSpy
 {
@@ -81,8 +74,9 @@ private:
          * consumes every sample it sees.
          */
         Trail::SampleRing ring;
-        /** Samples selected for the frame currently being painted. */
-        std::vector<Trail::Sample> samples;
+        /** Decoupled per-output state for each trail renderer. */
+        ArrayTrailRenderer::ViewState arrayState;
+        MotionBlurRenderer::ViewState motionBlurState;
         /**
          * Cursor geometry the samples of this frame were selected and damaged
          * with. Stored per frame so that a cursor change processed between
@@ -90,9 +84,9 @@ private:
          * make the drawn geometry differ from the damaged geometry.
          */
         Trail::CursorShape cursorShape;
-        /** Area covered by the cursors drawn in this frame (logical coords). */
+        /** Area covered by all active trail renderers in this frame (logical coords). */
         Region damage;
-        /** Area covered by the cursors drawn in the previous frame. */
+        /** Area covered by all active trail renderers in the previous frame. */
         Region previousDamage;
         /** Start of the sampling window used by the last collected frame. */
         Trail::TimeUs lastCollect = 0;
@@ -129,7 +123,8 @@ private:
     struct CaptureViewState
     {
         RenderView *view = nullptr;
-        std::vector<Trail::Sample> samples;
+        ArrayTrailRenderer::ViewState arrayState;
+        MotionBlurRenderer::ViewState motionBlurState;
         Trail::CursorShape cursorShape;
         Region damage;
         Region previousDamage;
@@ -171,14 +166,6 @@ private:
     /** Prepare a non-output capture render pass (PipeWire screencast, screenshot). */
     void prePaintCapture(ScreenPrePaintData &data);
 
-    /** Render the prepared trail samples into @p renderTarget. */
-    void paintTrail(const RenderTarget &renderTarget,
-                    const RenderViewport &viewport,
-                    const std::vector<Trail::Sample> &samples,
-                    const Trail::CursorShape &cursorShape,
-                    bool hasHead,
-                    const QPointF &headPos);
-
     /** Maximum scale across all known outputs (for crisp GPU cursor rendering). */
     double maxOutputScale() const;
 
@@ -194,17 +181,8 @@ private:
     /** Look up or upload a QImage-backed cursor texture in the small LRU cache. */
     GLTexture *getOrUploadCachedTexture(const QImage &image);
 
-    /** Lazily compile the batched single-draw-call trail shader. */
-    bool ensureTrailShader();
-
-    /** Fallback renderer when the custom batched shader is unavailable. */
-    void paintFallback(const RenderTarget &renderTarget,
-                       const QMatrix4x4 &projection,
-                       const std::vector<Trail::Sample> &samples,
-                       bool hasHead,
-                       double scale,
-                       const QSizeF &deviceSize,
-                       const QPointF &deviceHotspot);
+    /** True when the master switch and at least one trail renderer are enabled. */
+    bool anyFeatureEnabled() const noexcept;
 
     /** True when this frame can actually collect and paint cursor samples. */
     bool canDraw() const;
@@ -212,11 +190,6 @@ private:
     /**
      * True when the render pass currently being prepared draws to an actual
      * output rather than into an offscreen capture target.
-     *
-     * Every capture path -- screencast, screenshot, color picker, the screen
-     * transform -- renders the same scene through the same effect chain, but
-     * into its own buffer and with its own RenderView. Those passes must not
-     * touch the per-output frame state; see prePaintScreen().
      */
     bool isOutputRenderPass(LogicalOutput *screen) const;
 
@@ -238,13 +211,9 @@ private:
     Trail::SampleHistory m_captureHistory;
     /** Per capture-view state, cleaned up automatically on RenderView::destroyed. */
     std::vector<std::unique_ptr<CaptureViewState>> m_captureViews;
+    /** Reusable scratch buffer for per-frame raw sample collection. */
+    std::vector<Trail::Sample> m_rawSamples;
 
-    /**
-     * View of the render pass being prepared. paintScreen() is not told which
-     * view it paints for, so prePaintScreen() records it here; the two are
-     * always called as a pair for one pass. Compared against the output's own
-     * view by isOutputRenderPass().
-     */
     RenderView *m_currentView = nullptr;
     LogicalOutput *m_currentScreen = nullptr;
     RenderView *m_currentCaptureView = nullptr;
@@ -259,24 +228,11 @@ private:
 
     Trail::CursorShape m_cursorShape;
     CursorImageState m_cursorImageState;
-    /**
-     * Set when the compositor reports new cursor contents. Together with
-     * cursorGeometryChanged() this keeps the cached texture up to date without
-     * refreshing on every frame.
-     */
     bool m_cursorDirty = true;
 
-    /** Batched trail shader (per-sample fade + real-cursor alpha masking). */
-    std::unique_ptr<GLShader> m_trailShader;
-    bool m_trailShaderAttempted = false;
-    int m_locTextureMatrix = -1;
-    int m_locCursorOrigin = -1;
-    int m_locCursorInvSize = -1;
-    int m_locMaskCursor = -1;
-
-    /** Reusable vertex scratch buffers (zero steady-state heap allocation). */
-    std::vector<GLVertex3D> m_vertices3D;
-    std::vector<GLVertex2D> m_vertices2D;
+    /** Independent, decoupled trail renderers. */
+    MotionBlurRenderer m_motionBlurRenderer;
+    ArrayTrailRenderer m_arrayRenderer;
 
     /**
      * Output whose frame is currently being prepared and has to composite the
@@ -284,19 +240,8 @@ private:
      */
     LogicalOutput *m_scanoutBlockOutput = nullptr;
 
-    /** Upper bound on cursors drawn per frame. */
-    int m_maxSamples = 256;
-    /**
-     * Whether to block direct scanout (and thus DRM cursor/overlay planes)
-     * while a trail is active. Off by default to preserve the hardware cursor
-     * plane and fullscreen direct scanout.
-     */
     bool m_blockDirectScanout = false;
-    /** Whether to render the trail into PipeWire screencasts and screenshots. */
     bool m_includeInCapture = true;
-    /** Width-of-zero layered opacity parameters and precomputed per-level table. */
-    Trail::FractalOpacityConfig m_fade;
-    Trail::LevelOpacityTable m_levelOpacities{};
     bool m_enabled = true;
 
     // Diagnostics only.

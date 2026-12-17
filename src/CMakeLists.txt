@@ -6,8 +6,17 @@ kcoreaddons_add_plugin(trail
         main.cpp
         traileffect.cpp
         traileffect.h
+        trailrenderer.h
         trailsample.cpp
         trailsample.h
+        arraytrailmath.cpp
+        arraytrailmath.h
+        arraytrailrenderer.cpp
+        arraytrailrenderer.h
+        motionblurmath.cpp
+        motionblurmath.h
+        motionblurrenderer.cpp
+        motionblurrenderer.h
         metadata.json
     INSTALL_NAMESPACE "kwin/effects/plugins"
 )

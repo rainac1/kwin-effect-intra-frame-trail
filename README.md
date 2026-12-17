@@ -1,6 +1,6 @@
 # Intra-frame Trail
 
-Intra-frame Trail is a KWin effect that renders a single-frame cursor trail, drawing every mouse sample within the frame without discarding intermediate sample data to improve click accuracy.
+Intra-frame Trail is a KWin effect that renders a single-frame companion trail behind the system pointer without discarding intermediate high-polling-rate mouse samples, improving visual smoothness and click accuracy. It provides two independent trail modes that can be toggled separately or layered together: a **discrete cursor array** (drawing every pointer sample within the frame) and a **1-frame motion blur trail** (a continuous motion-blurred streak along the frame's path).
 
 The following is a demonstration video; the right side shows the view with this KWin effect enabled:
 
@@ -137,30 +137,55 @@ trailEnabled=true
 
 [Effect-trail]
 Enabled=true
-MaxSamples=256
 BlockDirectScanout=false
 IncludeInCapture=true
+
+MotionBlurEnabled=false
+MotionBlurOpacity=1.0
+
+ArrayEnabled=false
+MaxSamples=256
 Fade=true
 FadeMode=geometric
 FadeBase=1.618
 ```
 
-The trail is always exactly one frame long: the effect draws every sample the pointer produced since the previous frame.
-- `MaxSamples` caps how many cursors are drawn per frame.
-- `BlockDirectScanout` (`false` by default) keeps KWin's hardware cursor plane and fullscreen direct scanout intact on normal composited desktops; set to `true` to pull fullscreen direct-scanout windows back into compositing so the trail can draw over them.
-- `IncludeInCapture` (`true` by default) renders the trail into PipeWire screencasts (OBS, Spectacle video, screen sharing) and screenshots using an isolated non-destructive sample history and per-capture-view damage tracking, without disturbing physical outputs. Tiny targets such as color pickers are always excluded. Set to `false` to omit the trail from captures.
-- `Fade` (`true` by default) enables width-of-zero hierarchical opacity across the frame's `n` cursors (numbered `0` to `n - 1` from newest to oldest): cursor `0` sits at level `0` (opacity `1.0`), and with `m = floor(log2(n - 1)) + 1` and `v = ctz(k)` (`2^v = lowbit(k)`), cursor `k` (`1 <= k <= n - 1`) belongs to level `L = m - v` (`1 <= L <= m`). Each level computes a preset perceived brightness `p(L)`:
-  - `FadeMode=geometric` (default): `p(L) = pow(FadeBase, -L)`, defaulting to `FadeBase=1.618`.
-  The final opacity always applies fixed 2.2 inverse-gamma compensation `pow(p(L), 1 / 2.2)` for linear-space blending under sRGB compositing (with `FadeBase=1.618`, `1.618^(1/2.2) ≈ 1.2445`). Setting `Fade=false` or `FadeBase=1.0` draws every copy at full opacity.
+Both trail modes are always exactly one frame long: each composited frame collects every pointer sample produced since the previous frame and dispatches them to two independent renderers. Neither mode draws a sharp copy of the current cursor—both mask out the real cursor's alpha silhouette so they act strictly as companions to KWin's hardware or software cursor.
 
-KWin re-reads the `[Effect-trail]` settings when `kwinrc` changes; the `[Plugins] trailEnabled` switch is only read at session start (see [docs/USAGE.md](docs/USAGE.md)).
+#### General
+
+- `Enabled` (`true` by default): Master runtime switch, separate from `[Plugins] trailEnabled`. Lets you pause or resume the effect live via `reconfigureEffect` without unloading the plugin or restarting the session.
+- `BlockDirectScanout` (`false` by default): Keeps KWin's hardware cursor plane and fullscreen direct scanout intact on normal composited desktops. Set to `true` only if you want trails drawn over fullscreen direct-scanout windows (such as fullscreen videos or games), at the cost of pulling those windows and the cursor off their hardware planes while moving.
+- `IncludeInCapture` (`true` by default): Renders active trails into PipeWire screencasts (OBS, Spectacle video, screen sharing) and screenshots using an isolated, non-destructive sample history and per-capture-view damage tracking, without disturbing physical outputs. Tiny targets such as 1×1 color pickers are always excluded. Set to `false` to omit trails from captures.
+
+#### Motion blur
+
+- `MotionBlurEnabled` (`false` by default): Independently toggles the 1-frame continuous motion blur trail. Enable at least one trail mode (`MotionBlurEnabled` or `ArrayEnabled`) to render a trail. It follows the pointer's actual path within the frame, stitches seamlessly head-to-tail across adjacent frames (breaking cleanly across pointer warps or VRR), and layers **on top of** the cursor array when both modes are enabled.
+- `MotionBlurOpacity` (`1.0` by default, any value `>= 0.0`): Multiplier for the motion blur trail's opacity.
+  - `1.0` preserves the cursor's total integrated luminance and alpha coverage as it spreads over the entire distance `L` traveled in that frame (`alpha coverage ≈ effective cursor width along the motion direction / L`). Because a standard arrow cursor is only a few pixels wide and a fast flick easily covers 100+ px per frame, `1.0` can appear very faint—especially a dark cursor over a bright background.
+  - Values `< 1.0` make the blur subtler; values `> 1.0` (e.g., `2.0`–`5.0`) boost visibility to compensate for the faintness of `1.0`, while capping alpha coverage at `1.0` before masking out the real cursor head so slow-moving regions preserve the original cursor color without exceeding full opacity (clamping coverage to `[0, 1]`).
+
+#### Cursor array
+
+- `ArrayEnabled` (`false` by default): Independently toggles the discrete cursor array trail, which draws a copy of the cursor at every pointer position sampled during the frame (layered underneath the motion blur when both modes are enabled). Enable at least one trail mode (`ArrayEnabled` or `MotionBlurEnabled`) to render a trail.
+- `MaxSamples` (`256` by default, clamped to `1`–`1024`): Upper bound on how many cursor copies the array renderer draws per frame, keeping per-frame GPU vertex and fill cost bounded on ultra-high-polling-rate mice (e.g., 4–8 kHz). When more samples arrive in a frame, the newest ones closest to the pointer are kept. This limit applies only to the cursor array and does not truncate the motion blur trajectory.
+- `Fade` (`true` by default): Enables width-of-zero hierarchical opacity so sparser coarse-level copies remain visually prominent while denser intermediate samples fade progressively, keeping high-polling-rate trails legible instead of merging into an opaque ribbon. Across the frame's `n` cursors (numbered `0` to `n - 1` from newest to oldest, with the real cursor at `k = 0`, level `0`, opacity `1.0`), `m = floor(log2(n - 1)) + 1` and `v = ctz(k)` (`2^v = lowbit(k)`) map cursor `k` (`1 <= k <= n - 1`) to level `L = m - v` (`1 <= L <= m`), each with linear opacity weight `p(L)`:
+  - `FadeMode=geometric` (default): `p(L) = pow(FadeBase, -L)`, defaulting to `FadeBase=1.618` (clamped to `1.0`–`16.0`).
+  The final opacity applies fixed 2.2 inverse-gamma compensation `pow(p(L), 1 / 2.2)` to compensate for blending directly in a gamma-encoded (non-linear) framebuffer (with `FadeBase=1.618`, `1.618^(1/2.2) ≈ 1.2445`). Setting `Fade=false` or `FadeBase=1.0` draws every copy at full opacity.
+
+KWin re-reads `[Effect-trail]` settings when `kwinrc` changes (or immediately via `gdbus call --session --dest org.kde.KWin --object-path /Effects --method org.kde.kwin.Effects.reconfigureEffect trail`); the `[Plugins] trailEnabled` switch is only read at session start (see [docs/USAGE.md](docs/USAGE.md)).
 
 ## Files
 
 | Path | Purpose |
 | :--- | :--- |
-| `src/trailsample.{h,cpp}` | Sample ring buffer, cursor geometry, sampling window |
-| `src/traileffect.{h,cpp}` | `Effect` + `InputEventSpy`, damage tracking, OpenGL drawing |
+| `src/trailsample.{h,cpp}` | Sample ring buffer, non-destructive history, cursor geometry |
+| `src/trailrenderer.h` | Shared per-frame input and render context contracts |
+| `src/arraytrailmath.{h,cpp}` | Width-of-zero hierarchical opacity math for the cursor array |
+| `src/arraytrailrenderer.{h,cpp}` | Independent batched OpenGL renderer for the cursor array trail |
+| `src/motionblurmath.{h,cpp}` | 1-frame polyline stitching, warp breaking, simplification, swept bounds |
+| `src/motionblurrenderer.{h,cpp}` | Independent Multi-Tap Gather motion blur renderer |
+| `src/traileffect.{h,cpp}` | `Effect` + `InputEventSpy`, cursor texture cache, damage orchestration |
 | `src/main.cpp` | Plugin factory |
 | `src/metadata.json` | Embedded plugin metadata |
 | [docs/USAGE.md](docs/USAGE.md) | Discovery, configuration, troubleshooting |
@@ -169,8 +194,12 @@ KWin re-reads the `[Effect-trail]` settings when `kwinrc` changes; the `[Plugins
 ## Notes
 
 - **Plugin ID:** The plugin ID is the file name (`trail.so`), not a field in `metadata.json`.
-- **Color management:** The trail is converted from sRGB into the output's color description, so it follows display brightness, Night Light, and HDR settings the same way the composited pointer does, in both SDR and HDR modes.
-- **Erasing frame:** The effect keeps one repaint scheduled while a trail is on screen. Because the trail is drawn on top of the scene, it only disappears when a later frame repaints the region it was drawn into; while the pointer moves, motion events schedule those frames anyway, but once it stops nothing else produces damage and the last copy would stay behind as a bright edge around the pointer.
+- **System cursor role:** This effect renders only the trailing companion behind the pointer and never draws a sharp replacement cursor itself:
+  - **Hardware cursor** (default, `BlockDirectScanout=false`): KWin keeps the real pointer on its dedicated hardware cursor plane on top of the trail with minimal latency, providing the sharp cursor head while this effect supplies the trail behind it.
+  - **Software cursor** (e.g., `BlockDirectScanout=true`, nested sessions, or cursor-included captures): KWin composites the sharp pointer into the scene, and the trail masks out the pointer's alpha silhouette (`1 - α_cursor`) so it sits cleanly behind without overdrawing it.
+  - **No cursor** (hidden or blank cursor, or captures that exclude the pointer): no sharp cursor head is added by this effect; when the system cursor is hidden or blank the trail stands down, and cursor-excluded captures show only the trail.
+- **Color management:** Both trail modes convert the sRGB cursor into the output's color description, so they follow display brightness, Night Light, and HDR settings the same way the composited pointer does in both SDR and HDR modes.
+- **Erasing frame:** The effect keeps one repaint scheduled while a trail is on screen. Because trails are drawn on top of the scene, they only disappear when a later frame repaints the region they were drawn into; while the pointer moves, motion events schedule those frames anyway, but once it stops nothing else produces damage and the last frame's trail would stay behind until something else repainted that area.
 - **Screenshots and screencasts:** Enabled by default (`IncludeInCapture=true`), so PipeWire recordings and screenshots include the trail without affecting the physical display's refresh rate or damage tracking. Set `IncludeInCapture=false` to omit the trail from captures, or `TRAIL_KWIN_SELFCHECK=1` to log pixel readback diagnostics on output passes.
 - **Multi-monitor & mixed scaling:** Every output gets the trail, including on multi-monitor and mixed-scaling setups—each output has its own sample buffer and damage, so one monitor being painted first does not consume the samples of the others.
 - **Shake Cursor:** Shake Cursor magnifies the pointer on fast back-and-forth motion, which is the exact motion that reveals a trail. To disable it:
