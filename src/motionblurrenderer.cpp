@@ -123,9 +123,8 @@ void MotionBlurRenderer::cleanupGL()
 {
     m_blurShader.reset();
     m_blurShaderAttempted = false;
-    m_bgFbo.reset();
-    m_bgTexture.reset();
-    m_bgFormat = 0;
+    m_bgTargets.clear();
+    m_maxTexSize = 0;
     m_locBgSampler = -1;
     m_locHasBg = -1;
     m_locCursorTexMatrix = -1;
@@ -139,55 +138,78 @@ void MotionBlurRenderer::cleanupGL()
     m_locPoints = -1;
 }
 
-bool MotionBlurRenderer::ensureBgTarget(const QSize &neededSize, GLenum desiredFormat)
+MotionBlurRenderer::BgTarget *MotionBlurRenderer::ensureBgTarget(const QSize &neededSize, GLenum desiredFormat)
 {
     if (neededSize.width() <= 0 || neededSize.height() <= 0) {
-        return false;
+        return nullptr;
     }
 
-    GLint maxTexSize = 4096;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
-    if (neededSize.width() > maxTexSize || neededSize.height() > maxTexSize) {
-        return false;
+    if (m_maxTexSize <= 0) {
+        GLint maxTexSize = 4096;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
+        m_maxTexSize = std::max<GLint>(1, maxTexSize);
+    }
+    if (neededSize.width() > m_maxTexSize || neededSize.height() > m_maxTexSize) {
+        return nullptr;
     }
 
-    const bool formatMatches = (m_bgFormat == desiredFormat);
-    if (m_bgTexture && m_bgFbo && m_bgFbo->valid() && formatMatches
-        && m_bgTexture->width() >= neededSize.width()
-        && m_bgTexture->height() >= neededSize.height()) {
-        return true;
+    BgTarget *slot = nullptr;
+    for (BgTarget &entry : m_bgTargets) {
+        if (entry.requestedFormat == desiredFormat) {
+            if (entry.texture && entry.fbo && entry.fbo->valid()
+                && entry.texture->width() >= neededSize.width()
+                && entry.texture->height() >= neededSize.height()) {
+                return &entry;
+            }
+            slot = &entry;
+            break;
+        }
     }
 
-    const int allocW = std::min(int(maxTexSize), std::max(kMinBgTargetExtent, alignUp(neededSize.width(), kBgTargetGranularity)));
-    const int allocH = std::min(int(maxTexSize), std::max(kMinBgTargetExtent, alignUp(neededSize.height(), kBgTargetGranularity)));
+    const int allocW = std::min(int(m_maxTexSize), std::max(kMinBgTargetExtent, alignUp(neededSize.width(), kBgTargetGranularity)));
+    const int allocH = std::min(int(m_maxTexSize), std::max(kMinBgTargetExtent, alignUp(neededSize.height(), kBgTargetGranularity)));
     const QSize allocSize(allocW, allocH);
 
-    m_bgFbo.reset();
-    m_bgTexture.reset();
-    m_bgFormat = 0;
+    if (slot) {
+        slot->fbo.reset();
+        slot->texture.reset();
+        slot->actualFormat = 0;
+    }
 
     GLenum chosenFormat = desiredFormat;
-    m_bgTexture = GLTexture::allocate(chosenFormat, allocSize);
-    if (!m_bgTexture && chosenFormat != GL_RGBA8) {
+    std::unique_ptr<GLTexture> texture = GLTexture::allocate(chosenFormat, allocSize);
+    if (!texture && chosenFormat != GL_RGBA8) {
         chosenFormat = GL_RGBA8;
-        m_bgTexture = GLTexture::allocate(chosenFormat, allocSize);
+        texture = GLTexture::allocate(chosenFormat, allocSize);
     }
-    if (!m_bgTexture) {
-        return false;
-    }
-
-    m_bgTexture->setFilter(GL_NEAREST);
-    m_bgTexture->setWrapMode(GL_CLAMP_TO_EDGE);
-    m_bgFbo = std::make_unique<GLFramebuffer>(m_bgTexture.get());
-    if (!m_bgFbo->valid()) {
-        m_bgFbo.reset();
-        m_bgTexture.reset();
-        return false;
+    if (!texture) {
+        return nullptr;
     }
 
-    m_bgFormat = chosenFormat;
-    qCDebug(TRAIL) << "allocated motion blur linear-blend background target:" << allocSize << "format" << Qt::hex << chosenFormat;
-    return true;
+    texture->setFilter(GL_NEAREST);
+    texture->setWrapMode(GL_CLAMP_TO_EDGE);
+    auto fbo = std::make_unique<GLFramebuffer>(texture.get());
+    if (!fbo->valid()) {
+        return nullptr;
+    }
+
+    if (!slot) {
+        m_bgTargets.push_back(BgTarget{
+            .requestedFormat = desiredFormat,
+            .actualFormat = chosenFormat,
+            .texture = std::move(texture),
+            .fbo = std::move(fbo),
+        });
+        slot = &m_bgTargets.back();
+    } else {
+        slot->actualFormat = chosenFormat;
+        slot->texture = std::move(texture);
+        slot->fbo = std::move(fbo);
+    }
+
+    qCDebug(TRAIL) << "allocated motion blur linear-blend background target:" << allocSize
+                   << "requested" << Qt::hex << desiredFormat << "actual" << chosenFormat;
+    return slot;
 }
 
 void MotionBlurRenderer::paint(const TrailRenderContext &ctx, const ViewState &state)
@@ -234,7 +256,8 @@ void MotionBlurRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
     // because glBlitFramebuffer obeys GL_SCISSOR_TEST.
     bool hasBg = false;
     const GLenum desiredFormat = chooseBgFormat(ctx.renderTarget);
-    if (ensureBgTarget(blitSize, desiredFormat)) {
+    BgTarget *bgTarget = ensureBgTarget(blitSize, desiredFormat);
+    if (bgTarget) {
         if (scissorWasEnabled) {
             glDisable(GL_SCISSOR_TEST);
         }
@@ -242,10 +265,10 @@ void MotionBlurRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
             glDisable(GL_BLEND);
         }
 
-        hasBg = m_bgFbo->blitFromRenderTarget(ctx.renderTarget,
-                                              ctx.viewport,
-                                              logicalBounds,
-                                              Rect(QPoint(0, 0), blitSize));
+        hasBg = bgTarget->fbo->blitFromRenderTarget(ctx.renderTarget,
+                                                    ctx.viewport,
+                                                    logicalBounds,
+                                                    Rect(QPoint(0, 0), blitSize));
 
         if (scissorWasEnabled) {
             glEnable(GL_SCISSOR_TEST);
@@ -257,9 +280,9 @@ void MotionBlurRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
     QVector2D bgUvBR(0.0f, 0.0f);
     QVector2D bgUvBL(0.0f, 0.0f);
     if (hasBg) {
-        const float uMax = float(blitSize.width()) / float(m_bgTexture->width());
-        const float vMax = float(blitSize.height()) / float(m_bgTexture->height());
-        const QMatrix4x4 bgTexMatrix = m_bgTexture->matrix(NormalizedCoordinates);
+        const float uMax = float(blitSize.width()) / float(bgTarget->texture->width());
+        const float vMax = float(blitSize.height()) / float(bgTarget->texture->height());
+        const QMatrix4x4 bgTexMatrix = bgTarget->texture->matrix(NormalizedCoordinates);
         bgUvTL = (bgTexMatrix * QVector4D(0.0f, 0.0f, 0.0f, 1.0f)).toVector2D();
         bgUvTR = (bgTexMatrix * QVector4D(uMax, 0.0f, 0.0f, 1.0f)).toVector2D();
         bgUvBR = (bgTexMatrix * QVector4D(uMax, vMax, 0.0f, 1.0f)).toVector2D();
@@ -355,7 +378,7 @@ void MotionBlurRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
     ctx.cursorTexture->bind();
     if (hasBg) {
         glActiveTexture(GL_TEXTURE1);
-        m_bgTexture->bind();
+        bgTarget->texture->bind();
     }
 
     GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
@@ -365,7 +388,7 @@ void MotionBlurRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
 
     if (hasBg) {
         glActiveTexture(GL_TEXTURE1);
-        m_bgTexture->unbind();
+        bgTarget->texture->unbind();
     }
     glActiveTexture(GL_TEXTURE0);
     ctx.cursorTexture->unbind();

@@ -9,6 +9,7 @@
 #include <epoxy/gl.h>
 
 #include <memory>
+#include <vector>
 
 class KConfigGroup;
 
@@ -75,8 +76,16 @@ public:
     void cleanupGL();
 
 private:
+    struct BgTarget
+    {
+        GLenum requestedFormat = 0;
+        GLenum actualFormat = 0;
+        std::unique_ptr<GLTexture> texture;
+        std::unique_ptr<GLFramebuffer> fbo;
+    };
+
     bool ensureShader();
-    bool ensureBgTarget(const QSize &neededSize, GLenum desiredFormat);
+    BgTarget *ensureBgTarget(const QSize &neededSize, GLenum desiredFormat);
 
     std::unique_ptr<GLShader> m_blurShader;
     bool m_blurShaderAttempted = false;
@@ -92,10 +101,9 @@ private:
     int m_locPointCount = -1;
     int m_locPoints = -1;
 
-    /** Reusable local background copy target for true linear-space compositing. */
-    std::unique_ptr<GLTexture> m_bgTexture;
-    std::unique_ptr<GLFramebuffer> m_bgFbo;
-    GLenum m_bgFormat = 0;
+    /** Reusable local background copy targets keyed by requested format. */
+    std::vector<BgTarget> m_bgTargets;
+    GLint m_maxTexSize = 0;
 
     bool m_enabled = false;
     float m_opacity = 1.0f;
