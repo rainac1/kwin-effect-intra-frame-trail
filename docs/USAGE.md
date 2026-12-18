@@ -91,11 +91,12 @@ That live call requires the running KWin to have the plugin on Qt's plugin path.
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `Enabled` | `true` | Master runtime switch; does not unload the plugin |
+| `HideSystemCursor` | `false` | Hide KWin's system cursor so each enabled renderer performs its own complete rendering (array draws the head cursor; motion blur draws the full unmasked streak without a crisp head while moving and converges to a crisp cursor when stationary) |
 | `ArrayEnabled` | `false` | Independently enable or disable the discrete cursor array trail |
 | `MotionBlurEnabled` | `false` | Independently enable or disable the 1-frame Multi-Tap Gather motion blur trail (layered on top of the cursor array when both are enabled) |
-| `MotionBlurOpacity` | `1.0` | Opacity multiplier (`>= 0.0`) for the motion blur trail; `1.0` preserves total integrated luminance and alpha coverage over the 1-frame path (often faint on thin cursors during fast flicks), while values `> 1.0` (e.g., `2.0`–`5.0`) boost visibility with coverage capped at `1.0` |
+| `MotionBlurOpacity` | `1.0` | Opacity multiplier (`>= 0.0`) for the motion blur trail (`0.0` disables motion blur output); `1.0` preserves total integrated luminance and alpha coverage over the 1-frame path (often faint on thin cursors during fast flicks), while values `> 1.0` (e.g., `2.0`–`5.0`) boost visibility with coverage capped at `1.0`. Under `HideSystemCursor=true`, the converged stationary cursor renders at `min(MotionBlurOpacity, 1.0)` |
 | `MaxSamples` | `256` | Per-frame draw budget for the cursor array |
-| `BlockDirectScanout` | `false` | Force compositing over fullscreen direct-scanout windows (also disables hardware cursor plane while active) |
+| `BlockDirectScanout` | `false` | Force compositing over fullscreen direct-scanout windows while moving (also disables hardware cursor plane while active). Under `HideSystemCursor=true`, direct scanout is always blocked while a non-blank cursor is visible |
 | `IncludeInCapture` | `true` | Render the trail into PipeWire screencasts and screenshots using an isolated capture path (color pickers are always excluded) |
 | `Fade` | `true` | Enable width-of-zero hierarchical opacity (`L = m - ctz(k)`) with fixed 2.2 inverse-gamma (OETF) compensation (`pow(p, 1 / 2.2)`) for gamma-encoded framebuffer blending |
 | `FadeMode` | `geometric` | Attenuation curve per level (`geometric`: `pow(FadeBase, -L)`) |

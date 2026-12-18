@@ -32,9 +32,12 @@ class GLTexture;
  * and dispatched once per frame to each enabled trail renderer:
  * 1. ArrayTrailRenderer (underneath)
  * 2. MotionBlurRenderer (on top of cursor array)
- * Both renderers are completely decoupled and independently toggleable, and
- * both act strictly as companion trails behind the real hardware/software
- * cursor.
+ * Both renderers are completely decoupled and independently toggleable. By
+ * default they act as companion trails behind the real hardware/software
+ * cursor; when HideSystemCursor is enabled, the effect hides KWin's system
+ * cursor so each renderer performs its own complete rendering (array renders
+ * the head cursor itself; motion blur renders the full unmasked streak and
+ * converges to a crisp cursor when stationary).
  */
 class TrailEffect : public Effect, public InputEventSpy
 {
@@ -181,6 +184,12 @@ private:
     /** Look up or upload a QImage-backed cursor texture in the small LRU cache. */
     GLTexture *getOrUploadCachedTexture(const QImage &image);
 
+    /** Keep KWin's hideCursor/showCursor reference count in sync with config. */
+    void syncSystemCursorVisibility();
+
+    /** Schedule a repaint covering the current and previous cursor regions. */
+    void scheduleCursorRepaint(bool respectPending);
+
     /** True when the master switch and at least one trail renderer are enabled. */
     bool anyFeatureEnabled() const noexcept;
 
@@ -242,6 +251,8 @@ private:
 
     bool m_blockDirectScanout = false;
     bool m_includeInCapture = true;
+    bool m_hideSystemCursor = false;
+    bool m_systemCursorHidden = false;
     bool m_enabled = true;
 
     // Diagnostics only.

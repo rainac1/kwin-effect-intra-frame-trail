@@ -23,6 +23,13 @@ struct FrameInput
     CursorShape cursorShape;
     bool hasHead = false;
     QPointF headPos;
+    /**
+     * True when the effect is hiding the system cursor so each renderer
+     * performs its own complete render (array renders the head cursor; motion
+     * blur renders the full unmasked streak and converges to a crisp cursor
+     * when stationary) instead of masking out a real cursor on top.
+     */
+    bool hideSystemCursor = false;
     TimeUs frameTimeUs = 0;
     TimeUs frameIntervalUs = 0;
     /** Logical bounds of the target output or capture view. */
@@ -50,6 +57,7 @@ struct TrailRenderContext
     const Trail::CursorShape &cursorShape;
     bool hasHead = false;
     QPointF headPos;
+    bool hideSystemCursor = false;
 };
 
 } // namespace KWin

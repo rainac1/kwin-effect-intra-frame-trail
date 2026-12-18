@@ -331,10 +331,11 @@ void MotionBlurRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
     if (m_locCursorHotspot >= 0) {
         m_blurShader->setUniform(m_locCursorHotspot, QVector2D(float(deviceHotspot.x()), float(deviceHotspot.y())));
     }
+    const float effectiveOpacity = state.path.stationary ? std::min(m_opacity, 1.0f) : m_opacity;
     if (m_locOpacity >= 0) {
-        m_blurShader->setUniform(m_locOpacity, m_opacity);
+        m_blurShader->setUniform(m_locOpacity, effectiveOpacity);
     }
-    const bool maskCursor = ctx.hasHead && width > 0.0f && height > 0.0f;
+    const bool maskCursor = !ctx.hideSystemCursor && ctx.hasHead && width > 0.0f && height > 0.0f;
     if (m_locMaskCursor >= 0) {
         m_blurShader->setUniform(m_locMaskCursor, maskCursor ? 1 : 0);
     }

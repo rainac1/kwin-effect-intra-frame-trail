@@ -110,6 +110,20 @@ std::vector<RawVertex> simplifyPolyline(const std::vector<RawVertex> &verts, std
     return capped;
 }
 
+MotionBlurPath makeStationaryPath(const QPointF &headPos, const CursorShape &shape)
+{
+    const float x = float(headPos.x());
+    const float y = float(headPos.y());
+    MotionBlurPath path;
+    path.points = {
+        MotionBlurPoint{.x = x, .y = y, .cumulativeWeight = 0.0f},
+        MotionBlurPoint{.x = x, .y = y, .cumulativeWeight = 1.0f},
+    };
+    path.sweptBounds = segmentSweptRect(path.points[0], path.points[1], shape);
+    path.stationary = true;
+    return path;
+}
+
 } // namespace
 
 QRectF segmentSweptRect(const MotionBlurPoint &a, const MotionBlurPoint &b, const CursorShape &shape)
@@ -133,6 +147,9 @@ MotionBlurPath buildMotionBlurPath(MotionBlurAnchor &anchor, const FrameInput &i
         anchor.movedLastFrame = false;
         anchor.pos = input.headPos;
         anchor.time = input.frameTimeUs;
+        if (input.hideSystemCursor) {
+            return makeStationaryPath(input.headPos, input.cursorShape);
+        }
         return path;
     }
 
@@ -217,6 +234,9 @@ MotionBlurPath buildMotionBlurPath(MotionBlurAnchor &anchor, const FrameInput &i
 
     if (rawVerts.size() < 2 || totalLen < double(kMinMotionBlurDistancePx)) {
         anchor.movedLastFrame = false;
+        if (input.hideSystemCursor) {
+            return makeStationaryPath(input.headPos, input.cursorShape);
+        }
         return path;
     }
 
@@ -225,6 +245,9 @@ MotionBlurPath buildMotionBlurPath(MotionBlurAnchor &anchor, const FrameInput &i
     std::vector<RawVertex> verts = simplifyPolyline(rawVerts, kMaxMotionBlurPoints);
     if (verts.size() < 2) {
         anchor.movedLastFrame = false;
+        if (input.hideSystemCursor) {
+            return makeStationaryPath(input.headPos, input.cursorShape);
+        }
         return path;
     }
 
@@ -302,6 +325,20 @@ MotionBlurPath buildMotionBlurPath(MotionBlurAnchor &anchor, const FrameInput &i
         bounds = bounds.isEmpty() ? segRect : bounds.united(segRect);
     }
     path.sweptBounds = bounds;
+    return path;
+}
+
+MotionBlurPath makeStationaryPath(const QPointF &headPos, const CursorShape &shape)
+{
+    const float x = float(headPos.x());
+    const float y = float(headPos.y());
+    MotionBlurPath path;
+    path.points = {
+        MotionBlurPoint{.x = x, .y = y, .cumulativeWeight = 0.0f},
+        MotionBlurPoint{.x = x, .y = y, .cumulativeWeight = 1.0f},
+    };
+    path.sweptBounds = segmentSweptRect(path.points[0], path.points[1], shape);
+    path.stationary = true;
     return path;
 }
 

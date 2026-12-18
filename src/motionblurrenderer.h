@@ -43,6 +43,11 @@ public:
         {
             return path.isValid() && !damage.isEmpty();
         }
+
+        bool hasTrail() const noexcept
+        {
+            return hasBlur() && !path.stationary;
+        }
     };
 
     MotionBlurRenderer();
@@ -52,7 +57,7 @@ public:
 
     bool isEnabled() const noexcept
     {
-        return m_enabled;
+        return m_enabled && m_opacity > 0.0f;
     }
 
     float opacity() const noexcept

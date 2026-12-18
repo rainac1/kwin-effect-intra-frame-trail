@@ -56,6 +56,7 @@ constexpr Trail::TimeUs kMaxPlausibleEventAgeUs = 1'000'000;
 
 constexpr bool kDefaultBlockDirectScanout = false;
 constexpr bool kDefaultIncludeInCapture = true;
+constexpr bool kDefaultHideSystemCursor = false;
 constexpr int kMinCaptureExtentPx = 16;
 
 constexpr std::size_t kRingCapacity = 1024;
@@ -94,6 +95,17 @@ Trail::TimeUs frameIntervalFromView(const RenderView *view, const LogicalOutput 
     return std::clamp<Trail::TimeUs>(1'000'000'000ULL / refreshRateMHz, kMinFrameIntervalUs, kMaxFrameIntervalUs);
 }
 
+void preprocessItemTree(Item *item, ItemRenderer *renderer)
+{
+    if (!item || !renderer) {
+        return;
+    }
+    item->preprocess(renderer);
+    for (Item *child : item->childItems()) {
+        preprocessItemTree(child, renderer);
+    }
+}
+
 } // namespace
 
 TrailEffect::OutputFrameState::OutputFrameState()
@@ -108,7 +120,24 @@ TrailEffect::TrailEffect()
 
     connect(effects, &EffectsHandler::cursorShapeChanged, this, [this] {
         m_cursorDirty = true;
+        if (m_systemCursorHidden) {
+            scheduleCursorRepaint(false);
+        }
     });
+
+    if (Cursors *cursors = Cursors::self()) {
+        connect(cursors, &Cursors::currentCursorChanged, this, [this] {
+            m_cursorDirty = true;
+            if (m_systemCursorHidden) {
+                scheduleCursorRepaint(false);
+            }
+        });
+        connect(cursors, &Cursors::positionChanged, this, [this] {
+            if (m_systemCursorHidden) {
+                scheduleCursorRepaint(true);
+            }
+        });
+    }
 
     connect(effects, &EffectsHandler::screenAdded, this, [this](LogicalOutput *screen) {
         findOrCreateFrame(screen);
@@ -133,6 +162,16 @@ TrailEffect::TrailEffect()
 
 TrailEffect::~TrailEffect()
 {
+    if (m_systemCursorHidden && effects) {
+        effects->showCursor();
+        m_systemCursorHidden = false;
+        for (const OutputEntry &entry : m_frames) {
+            if (!entry.state->previousDamage.isEmpty()) {
+                effects->addRepaint(entry.state->previousDamage);
+            }
+        }
+    }
+
     effects->makeOpenGLContextCurrent();
     m_arrayRenderer.cleanupGL();
     m_motionBlurRenderer.cleanupGL();
@@ -231,12 +270,71 @@ double TrailEffect::maxOutputScale() const
     return maxScale;
 }
 
+void TrailEffect::syncSystemCursorVisibility()
+{
+    const bool shouldHide = m_hideSystemCursor && anyFeatureEnabled();
+    if (shouldHide == m_systemCursorHidden) {
+        return;
+    }
+    if (shouldHide) {
+        effects->hideCursor();
+        m_systemCursorHidden = true;
+    } else {
+        effects->showCursor();
+        m_systemCursorHidden = false;
+    }
+}
+
+void TrailEffect::scheduleCursorRepaint(bool respectPending)
+{
+    Region cursorRegion;
+    if (Cursor *cursor = Cursors::self()->currentCursor()) {
+        const QPointF pos = cursor->pos();
+        if (m_cursorShape.isValid()) {
+            const Trail::Sample sample{.x = float(pos.x()), .y = float(pos.y()), .time = 0, .warp = false};
+            const Rect shapeRect = toIntRect(Trail::cursorRect(sample, m_cursorShape));
+            if (!shapeRect.isEmpty()) {
+                cursorRegion += shapeRect;
+            }
+        }
+        const Rect geomRect = cursor->geometry().toAlignedRect();
+        if (!geomRect.isEmpty()) {
+            cursorRegion += geomRect;
+        }
+    }
+
+    Region repaintRegion;
+    for (OutputEntry &entry : m_frames) {
+        OutputFrameState &frame = *entry.state;
+        if (respectPending && frame.repaintPending) {
+            continue;
+        }
+        bool outputNeedsRepaint = false;
+        if (!cursorRegion.isEmpty() && (!entry.screen || cursorRegion.intersects(entry.screen->geometry()))) {
+            repaintRegion += cursorRegion;
+            outputNeedsRepaint = true;
+        }
+        if (!frame.previousDamage.isEmpty()) {
+            repaintRegion += frame.previousDamage;
+            outputNeedsRepaint = true;
+        }
+        if (outputNeedsRepaint) {
+            frame.repaintPending = true;
+        }
+    }
+
+    if (!repaintRegion.isEmpty()) {
+        effects->addRepaint(repaintRegion);
+    }
+}
+
 void TrailEffect::reconfigure(ReconfigureFlags flags)
 {
     Q_UNUSED(flags)
 
     const KConfigGroup config = KSharedConfig::openConfig()->group(QStringLiteral("Effect-trail"));
     m_enabled = config.readEntry("Enabled", true);
+    m_hideSystemCursor = config.readEntry("HideSystemCursor", kDefaultHideSystemCursor);
     m_blockDirectScanout = config.readEntry("BlockDirectScanout", kDefaultBlockDirectScanout);
     m_includeInCapture = config.readEntry("IncludeInCapture", kDefaultIncludeInCapture);
 
@@ -256,7 +354,18 @@ void TrailEffect::reconfigure(ReconfigureFlags flags)
         findOrCreateFrame(screen);
     }
 
-    if (anyFeatureEnabled()) {
+    const bool wasHidden = m_systemCursorHidden;
+    syncSystemCursorVisibility();
+
+    bool hasPendingErase = false;
+    for (const OutputEntry &entry : m_frames) {
+        if (!entry.state->previousDamage.isEmpty()) {
+            hasPendingErase = true;
+            break;
+        }
+    }
+
+    if (anyFeatureEnabled() || wasHidden != m_systemCursorHidden || hasPendingErase) {
         effects->addRepaintFull();
     }
 }
@@ -288,18 +397,23 @@ void TrailEffect::pointerMotion(PointerMotionEvent *event)
 
     m_captureHistory.push(sample);
 
-    bool needsRepaint = false;
+    Region repaintRegion;
     for (OutputEntry &entry : m_frames) {
         OutputFrameState &frame = *entry.state;
         frame.ring.push(sample);
-        if (!frame.repaintPending && (!entry.screen || entry.screen->geometry().intersects(intRect))) {
-            frame.repaintPending = true;
-            needsRepaint = true;
+        if (!frame.repaintPending) {
+            if (!entry.screen || entry.screen->geometry().intersects(intRect)) {
+                frame.repaintPending = true;
+                repaintRegion += intRect;
+            } else if (m_systemCursorHidden && !frame.previousDamage.isEmpty()) {
+                frame.repaintPending = true;
+                repaintRegion += frame.previousDamage;
+            }
         }
     }
 
-    if (needsRepaint) {
-        effects->addRepaint(sampleRect);
+    if (!repaintRegion.isEmpty()) {
+        effects->addRepaint(repaintRegion);
     }
 }
 
@@ -341,7 +455,7 @@ void TrailEffect::prePaintCapture(ScreenPrePaintData &data)
 
     capture.cursorShape = m_cursorShape;
     Cursor *cursor = Cursors::self()->currentCursor();
-    capture.hasHead = cursor && !Cursors::self()->isCursorHidden();
+    capture.hasHead = cursor && (m_systemCursorHidden || !Cursors::self()->isCursorHidden());
     capture.headPos = capture.hasHead ? cursor->pos() : QPointF();
 
     const OutputFrameState *outputFrame = data.screen ? findFrame(data.screen) : nullptr;
@@ -349,10 +463,37 @@ void TrailEffect::prePaintCapture(ScreenPrePaintData &data)
 
     capture.damage = Region();
 
-    if (vrrActive || !canDraw()) {
+    if (!canDraw() || (vrrActive && !m_systemCursorHidden)) {
         m_arrayRenderer.clearFrame(capture.arrayState);
         m_motionBlurRenderer.resetViewState(capture.motionBlurState);
         capture.lastSeq = m_captureHistory.writeSequence();
+    } else if (vrrActive) {
+        // Stand down trail rendering during VRR, but keep rendering the crisp
+        // stationary cursor when we are hiding KWin's system cursor.
+        m_motionBlurRenderer.resetViewState(capture.motionBlurState);
+        capture.lastSeq = m_captureHistory.writeSequence();
+
+        const Trail::TimeUs now = monotonicNowUs();
+        const Trail::TimeUs captureIntervalUs = frameIntervalFromView(data.view, data.screen);
+        const Trail::FrameInput input{
+            .rawSamples = {},
+            .cursorShape = capture.cursorShape,
+            .hasHead = capture.hasHead,
+            .headPos = capture.headPos,
+            .hideSystemCursor = true,
+            .frameTimeUs = now,
+            .frameIntervalUs = captureIntervalUs,
+            .viewBounds = QRectF(viewRect.x(), viewRect.y(), viewRect.width(), viewRect.height()),
+        };
+
+        if (m_motionBlurRenderer.isEnabled()) {
+            capture.damage |= m_motionBlurRenderer.prepareFrame(capture.motionBlurState, input);
+        }
+        if (m_arrayRenderer.isEnabled()) {
+            capture.damage |= m_arrayRenderer.prepareFrame(capture.arrayState, input);
+        } else {
+            m_arrayRenderer.clearFrame(capture.arrayState);
+        }
     } else {
         const Trail::TimeUs now = monotonicNowUs();
         const Trail::TimeUs captureIntervalUs = frameIntervalFromView(data.view, data.screen);
@@ -373,6 +514,7 @@ void TrailEffect::prePaintCapture(ScreenPrePaintData &data)
             .cursorShape = capture.cursorShape,
             .hasHead = capture.hasHead,
             .headPos = capture.headPos,
+            .hideSystemCursor = m_systemCursorHidden,
             .frameTimeUs = now,
             .frameIntervalUs = captureIntervalUs,
             .viewBounds = QRectF(viewRect.x(), viewRect.y(), viewRect.width(), viewRect.height()),
@@ -425,7 +567,7 @@ void TrailEffect::prePaintScreen(ScreenPrePaintData &data)
 
     frame.cursorShape = m_cursorShape;
     Cursor *cursor = Cursors::self()->currentCursor();
-    frame.hasHead = cursor && !Cursors::self()->isCursorHidden();
+    frame.hasHead = cursor && (m_systemCursorHidden || !Cursors::self()->isCursorHidden());
     frame.headPos = frame.hasHead ? cursor->pos() : QPointF();
 
     const bool vrrActive = data.frame && (data.frame->presentationMode() == PresentationMode::AdaptiveSync
@@ -440,11 +582,38 @@ void TrailEffect::prePaintScreen(ScreenPrePaintData &data)
     const bool drawable = canDraw();
     frame.damage = Region();
 
-    if (vrrActive) {
+    if (!drawable) {
         m_arrayRenderer.clearFrame(frame.arrayState);
         m_motionBlurRenderer.resetViewState(frame.motionBlurState);
+    } else if (vrrActive) {
         frame.ring.reset();
-    } else if (drawable) {
+        m_motionBlurRenderer.resetViewState(frame.motionBlurState);
+        if (!m_systemCursorHidden) {
+            m_arrayRenderer.clearFrame(frame.arrayState);
+        } else {
+            // Keep the cursor visible while standing down the trail during VRR.
+            const Rect screenGeo = data.screen->geometry();
+            const Trail::FrameInput input{
+                .rawSamples = {},
+                .cursorShape = frame.cursorShape,
+                .hasHead = frame.hasHead,
+                .headPos = frame.headPos,
+                .hideSystemCursor = true,
+                .frameTimeUs = now,
+                .frameIntervalUs = frameIntervalUs,
+                .viewBounds = QRectF(screenGeo.x(), screenGeo.y(), screenGeo.width(), screenGeo.height()),
+            };
+
+            if (m_motionBlurRenderer.isEnabled()) {
+                frame.damage |= m_motionBlurRenderer.prepareFrame(frame.motionBlurState, input);
+            }
+            if (m_arrayRenderer.isEnabled()) {
+                frame.damage |= m_arrayRenderer.prepareFrame(frame.arrayState, input);
+            } else {
+                m_arrayRenderer.clearFrame(frame.arrayState);
+            }
+        }
+    } else {
         Trail::TimeUs since = frame.lastCollect;
         if (since == 0) {
             since = now > frameIntervalUs ? now - frameIntervalUs : 0;
@@ -464,6 +633,7 @@ void TrailEffect::prePaintScreen(ScreenPrePaintData &data)
             .cursorShape = frame.cursorShape,
             .hasHead = frame.hasHead,
             .headPos = frame.headPos,
+            .hideSystemCursor = m_systemCursorHidden,
             .frameTimeUs = now,
             .frameIntervalUs = frameIntervalUs,
             .viewBounds = QRectF(screenGeo.x(), screenGeo.y(), screenGeo.width(), screenGeo.height()),
@@ -480,9 +650,6 @@ void TrailEffect::prePaintScreen(ScreenPrePaintData &data)
         } else {
             m_arrayRenderer.clearFrame(frame.arrayState);
         }
-    } else {
-        m_arrayRenderer.clearFrame(frame.arrayState);
-        m_motionBlurRenderer.resetViewState(frame.motionBlurState);
     }
 
     Region damage = frame.previousDamage;
@@ -537,6 +704,7 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
             .cursorShape = capture->cursorShape,
             .hasHead = capture->hasHead,
             .headPos = capture->headPos,
+            .hideSystemCursor = m_systemCursorHidden,
         };
 
         // Layering order: cursor array underneath, motion blur on top.
@@ -547,7 +715,10 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
             m_motionBlurRenderer.paint(renderCtx, capture->motionBlurState);
         }
 
-        if (!currentDamage.isEmpty()) {
+        const bool needsErase = !m_systemCursorHidden
+            ? !currentDamage.isEmpty()
+            : ((hasArray && capture->arrayState.hasTrail) || (hasBlur && capture->motionBlurState.hasTrail()));
+        if (needsErase && !currentDamage.isEmpty()) {
             effects->addRepaint(currentDamage);
         }
         return true;
@@ -581,6 +752,7 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
         .cursorShape = frame.cursorShape,
         .hasHead = frame.hasHead,
         .headPos = frame.headPos,
+        .hideSystemCursor = m_systemCursorHidden,
     };
 
     selfCheckBefore(currentDamage, viewport.scale(), renderTarget.size());
@@ -593,7 +765,10 @@ bool TrailEffect::paintScreen(const RenderTarget &renderTarget,
         m_motionBlurRenderer.paint(renderCtx, frame.motionBlurState);
     }
 
-    if (!currentDamage.isEmpty()) {
+    const bool needsErase = !m_systemCursorHidden
+        ? !currentDamage.isEmpty()
+        : ((hasArray && frame.arrayState.hasTrail) || (hasBlur && frame.motionBlurState.hasTrail()));
+    if (needsErase && !currentDamage.isEmpty()) {
         effects->addRepaint(currentDamage);
     }
 
@@ -746,7 +921,7 @@ bool TrailEffect::renderCursorItemToTexture(const Cursor *cursor, RenderView *vi
     WorkspaceScene *scene = effects->scene();
     Item *cursorItem = scene ? scene->cursorItem() : nullptr;
     ItemRenderer *renderer = (scene && view->renderDevice()) ? scene->renderer(view->renderDevice()) : nullptr;
-    if (!cursorItem || !renderer || !cursorItem->isVisible()) {
+    if (!cursorItem || !renderer || (!m_systemCursorHidden && !cursorItem->isVisible())) {
         return false;
     }
 
@@ -786,6 +961,10 @@ bool TrailEffect::renderCursorItemToTexture(const Cursor *cursor, RenderView *vi
     const GLboolean scissorWasEnabled = glIsEnabled(GL_SCISSOR_TEST);
     if (scissorWasEnabled) {
         glDisable(GL_SCISSOR_TEST);
+    }
+
+    if (!cursorItem->isVisible()) {
+        preprocessItemTree(cursorItem, renderer);
     }
 
     GLFramebuffer::pushFramebuffer(m_surfaceCursorFbo.get());
@@ -882,6 +1061,9 @@ bool TrailEffect::isOutputRenderPass(LogicalOutput *screen) const
 
 bool TrailEffect::isActive() const
 {
+    if (m_systemCursorHidden) {
+        return true;
+    }
     for (const OutputEntry &entry : m_frames) {
         const OutputFrameState &frame = *entry.state;
         if (!frame.previousDamage.isEmpty() || !frame.damage.isEmpty()) {
@@ -901,7 +1083,7 @@ bool TrailEffect::isActive() const
 
 bool TrailEffect::blocksDirectScanout() const
 {
-    return anyFeatureEnabled() && m_blockDirectScanout && m_scanoutBlockOutput;
+    return anyFeatureEnabled() && (m_blockDirectScanout || m_systemCursorHidden) && m_scanoutBlockOutput;
 }
 
 int TrailEffect::requestedEffectChainPosition() const

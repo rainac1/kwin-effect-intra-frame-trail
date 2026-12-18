@@ -34,6 +34,10 @@ public:
     {
         std::vector<Trail::Sample> samples;
         Region damage;
+        /** True when the newest sample in @c samples is the head cursor itself. */
+        bool headIncluded = false;
+        /** True when @c samples contains trailing samples that require an erasing frame. */
+        bool hasTrail = false;
     };
 
     ArrayTrailRenderer();
@@ -56,7 +60,7 @@ private:
     bool ensureShader();
     void paintFallback(const TrailRenderContext &ctx,
                        const QMatrix4x4 &projection,
-                       const std::vector<Trail::Sample> &samples,
+                       const ViewState &state,
                        double scale,
                        const QSizeF &deviceSize,
                        const QPointF &deviceHotspot);

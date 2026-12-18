@@ -82,29 +82,98 @@ Region ArrayTrailRenderer::prepareFrame(ViewState &state, const Trail::FrameInpu
 {
     state.samples.clear();
     state.damage = Region();
+    state.headIncluded = false;
+    state.hasTrail = false;
 
-    if (!m_enabled || !input.cursorShape.isValid() || input.rawSamples.empty()) {
+    if (!m_enabled || !input.cursorShape.isValid()) {
         return state.damage;
     }
 
-    const std::size_t total = input.rawSamples.size();
-    const std::size_t maxCount = std::size_t(m_maxSamples);
-    const std::size_t startIdx = (total > maxCount) ? (total - maxCount) : 0;
-
     const Rect viewBounds = toIntRect(input.viewBounds);
-    state.samples.reserve(total - startIdx);
 
-    for (std::size_t i = startIdx; i < total; ++i) {
-        const Trail::Sample &sample = input.rawSamples[i];
-        if (input.hasHead && isSameLogicalPoint(sample, input.headPos)) {
-            continue;
+    if (!input.hideSystemCursor) {
+        if (input.rawSamples.empty()) {
+            return state.damage;
         }
-        const Rect rect = toIntRect(Trail::cursorRect(sample, input.cursorShape));
-        if (!viewBounds.intersects(rect)) {
-            continue;
+
+        const std::size_t total = input.rawSamples.size();
+        const std::size_t maxCount = std::size_t(m_maxSamples);
+        const std::size_t startIdx = (total > maxCount) ? (total - maxCount) : 0;
+
+        state.samples.reserve(total - startIdx);
+
+        for (std::size_t i = startIdx; i < total; ++i) {
+            const Trail::Sample &sample = input.rawSamples[i];
+            if (input.hasHead && isSameLogicalPoint(sample, input.headPos)) {
+                continue;
+            }
+            const Rect rect = toIntRect(Trail::cursorRect(sample, input.cursorShape));
+            if (!viewBounds.intersects(rect)) {
+                continue;
+            }
+            state.samples.push_back(sample);
+            state.damage += rect;
         }
-        state.samples.push_back(sample);
-        state.damage += rect;
+
+        state.hasTrail = !state.samples.empty();
+        return state.damage;
+    }
+
+    if (!input.hasHead) {
+        return state.damage;
+    }
+
+    const Trail::Sample headSample{
+        .x = float(input.headPos.x()),
+        .y = float(input.headPos.y()),
+        .time = input.frameTimeUs,
+        .warp = false,
+    };
+    const Rect headRect = toIntRect(Trail::cursorRect(headSample, input.cursorShape));
+    const bool headVisible = viewBounds.intersects(headRect);
+
+    const std::size_t maxCount = std::size_t(m_maxSamples);
+    // Reserve one slot for the head cursor when it lies inside this view so it
+    // is never evicted by the MaxSamples budget.
+    const std::size_t trailBudget = headVisible ? (maxCount > 0 ? maxCount - 1 : 0) : maxCount;
+
+    if (trailBudget > 0 && !input.rawSamples.empty()) {
+        const std::size_t total = input.rawSamples.size();
+        std::size_t trailingCount = 0;
+        std::size_t firstIdx = total;
+        for (std::size_t i = total; i > 0 && trailingCount < trailBudget; --i) {
+            const Trail::Sample &sample = input.rawSamples[i - 1];
+            if (isSameLogicalPoint(sample, input.headPos)) {
+                continue;
+            }
+            const Rect rect = toIntRect(Trail::cursorRect(sample, input.cursorShape));
+            if (!viewBounds.intersects(rect)) {
+                continue;
+            }
+            firstIdx = i - 1;
+            ++trailingCount;
+        }
+
+        state.samples.reserve(trailingCount + (headVisible ? 1 : 0));
+        for (std::size_t i = firstIdx; i < total; ++i) {
+            const Trail::Sample &sample = input.rawSamples[i];
+            if (isSameLogicalPoint(sample, input.headPos)) {
+                continue;
+            }
+            const Rect rect = toIntRect(Trail::cursorRect(sample, input.cursorShape));
+            if (!viewBounds.intersects(rect)) {
+                continue;
+            }
+            state.samples.push_back(sample);
+            state.damage += rect;
+        }
+        state.hasTrail = !state.samples.empty();
+    }
+
+    if (headVisible) {
+        state.samples.push_back(headSample);
+        state.damage += headRect;
+        state.headIncluded = true;
     }
 
     return state.damage;
@@ -114,6 +183,8 @@ void ArrayTrailRenderer::clearFrame(ViewState &state) const
 {
     state.samples.clear();
     state.damage = Region();
+    state.headIncluded = false;
+    state.hasTrail = false;
 }
 
 void ArrayTrailRenderer::cleanupGL()
@@ -161,9 +232,12 @@ void ArrayTrailRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
         const float height = float(deviceSize.height());
 
         const std::size_t sampleCount = state.samples.size();
-        // When the real cursor is visible it occupies k = 0 (opacity 1.0), so
-        // the trail samples ordered newest-to-oldest take k = 1 .. n - 1.
-        const std::size_t headOffset = ctx.hasHead ? 1 : 0;
+        // When the head cursor is not part of state.samples (either drawn by
+        // KWin or currently on another output), it still occupies k = 0 so the
+        // trail samples ordered newest-to-oldest take k = 1 .. n - 1. When
+        // state.headIncluded is true, the head is the last entry and naturally
+        // receives k = 0 (opacity 1.0).
+        const std::size_t headOffset = (!state.headIncluded && ctx.hasHead) ? 1 : 0;
         const std::size_t totalCursors = sampleCount + headOffset;
 
         m_vertices3D.clear();
@@ -198,7 +272,7 @@ void ArrayTrailRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
         if (m_locTextureMatrix >= 0) {
             m_trailShader->setUniform(m_locTextureMatrix, texMatrix);
         }
-        const bool maskCursor = ctx.hasHead && width > 0.0f && height > 0.0f;
+        const bool maskCursor = !ctx.hideSystemCursor && ctx.hasHead && width > 0.0f && height > 0.0f;
         if (m_locMaskCursor >= 0) {
             m_trailShader->setUniform(m_locMaskCursor, maskCursor ? 1 : 0);
         }
@@ -221,7 +295,7 @@ void ArrayTrailRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
         vbo->render(GL_TRIANGLES);
         ctx.cursorTexture->unbind();
     } else {
-        paintFallback(ctx, projection, state.samples, scale, deviceSize, deviceHotspot);
+        paintFallback(ctx, projection, state, scale, deviceSize, deviceHotspot);
     }
 
     glBlendFunc(previousSource, previousDestination);
@@ -232,11 +306,12 @@ void ArrayTrailRenderer::paint(const TrailRenderContext &ctx, const ViewState &s
 
 void ArrayTrailRenderer::paintFallback(const TrailRenderContext &ctx,
                                        const QMatrix4x4 &projection,
-                                       const std::vector<Trail::Sample> &samples,
+                                       const ViewState &state,
                                        double scale,
                                        const QSizeF &deviceSize,
                                        const QPointF &deviceHotspot)
 {
+    const std::vector<Trail::Sample> &samples = state.samples;
     if (!m_fade.enabled) {
         const QMatrix4x4 texMatrix = ctx.cursorTexture->matrix(NormalizedCoordinates);
         const QVector2D uvTL = (texMatrix * QVector4D(0.0f, 0.0f, 0.0f, 1.0f)).toVector2D();
@@ -284,7 +359,7 @@ void ArrayTrailRenderer::paintFallback(const TrailRenderContext &ctx,
     ShaderBinder shader(ShaderTrait::MapTexture | ShaderTrait::Modulate | ShaderTrait::TransformColorspace);
     shader.shader()->setColorspaceUniforms(ColorDescription::sRGB, ctx.renderTarget.colorDescription(), RenderingIntent::Perceptual);
     const std::size_t sampleCount = samples.size();
-    const std::size_t headOffset = ctx.hasHead ? 1 : 0;
+    const std::size_t headOffset = (!state.headIncluded && ctx.hasHead) ? 1 : 0;
     const std::size_t totalCursors = sampleCount + headOffset;
     for (std::size_t i = 0; i < sampleCount; ++i) {
         const Trail::Sample &sample = samples[i];

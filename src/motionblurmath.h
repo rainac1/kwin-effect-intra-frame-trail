@@ -53,6 +53,12 @@ struct MotionBlurPath
 {
     std::vector<MotionBlurPoint> points;
     QRectF sweptBounds;
+    /**
+     * True when the path has converged to a stationary cursor at headPos
+     * (zero displacement while HideSystemCursor is active) rather than a
+     * motion blur streak that requires a follow-up erasing frame.
+     */
+    bool stationary = false;
 
     bool isValid() const noexcept
     {
